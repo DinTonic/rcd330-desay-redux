@@ -45,17 +45,17 @@ this repository.
 
 | Feature | State |
 |---|---|
-| **Wireless CarPlay**: video, touch, music through the car speakers, the car's microphone in calls | Working in the car |
-| **Automatic reconnect** to the last phone at start-up, no action on the phone | Working in the car |
-| **Wired CarPlay** with the dongle unplugged | Working in the car |
-| **Radio station names and preset logos** from a `radio/` folder on an SD card or USB stick | Working in the car |
-| **App-Connect**: the phone's name instead of "Realtek", and a **Phones** button to switch between up to eight phones, or forget one (✕) | Emulator-tested |
-| **Settings > System information**: a `Wireless CarPlay:330 Air <version>` row | Working in the car |
-| **Colour theme**: any UI colour (or green, amber, red, blue) from a `wcp-theme` file on a card ([docs](docs/switches-and-logs.md#colour-theme)) | Working in the car |
-| **Dongle plugged in after start-up**, unplugged and plugged in again | Working in the car |
-| **Car off and back** (standby): access point and Bluetooth off to save battery, back on at power-on | Working in the car |
-| **SSH** into the radio from a laptop on the dongle's access point, keys only | Working in the car |
-| **Safety**: an off switch on a card, and fallback to stock CarPlay after three failed starts | Working in the car |
+| **Wireless CarPlay**: video, touch, music through the car speakers, the car's microphone in calls | ✅ |
+| **Automatic reconnect** to the last phone at start-up, no action on the phone | ✅ |
+| **Wired CarPlay** with the dongle unplugged | ✅ |
+| **Radio station names and preset logos** from a `radio/` folder on an SD card or USB stick | ✅ |
+| **App-Connect**: the phone's name instead of "Realtek", and a **Phones** button to switch between up to eight phones, or forget one (✕) | ✅ |
+| **Settings > System information**: a `Wireless CarPlay:330 Air <version>` row | ✅ |
+| **Colour theme**: any UI colour (or green, amber, red, blue) from a `wcp-theme` file on a card ([docs](docs/switches-and-logs.md#colour-theme)) | ✅ |
+| **Dongle plugged in after start-up**, unplugged and plugged in again | ✅ |
+| **Car off and back** (standby): access point and Bluetooth off to save battery, back on at power-on | ✅ |
+| **SSH** into the radio from a laptop on the dongle's access point, keys only | ✅ |
+| **Safety**: an off switch on a card, and fallback to stock CarPlay after three failed starts | ✅ |
 
 Siri and navigation prompts use the same audio paths as calls and music but have not been confirmed in the car.
 Longer drives and short stops (standby) are still being tested. [docs/status.md](docs/status.md) has the detail
