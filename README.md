@@ -47,18 +47,16 @@ this repository.
 |---|---|
 | **Wireless CarPlay**: video, touch, music through the car speakers, the car's microphone in calls | Working in the car |
 | **Automatic reconnect** to the last phone at start-up, no action on the phone | Working in the car |
-| **Wired CarPlay** with the dongle unplugged | Still works, unchanged |
+| **Wired CarPlay** with the dongle unplugged | Working in the car |
 | **Radio station names and preset logos** from a `radio/` folder on an SD card or USB stick | Working in the car |
 | **App-Connect**: the phone's name instead of "Realtek", and a **Phones** button to switch between up to eight phones, or forget one (✕) | Emulator-tested |
-| **Settings > System information**: a `Wireless CarPlay:330 Air <version>` row | Emulator-tested |
-| **Colour theme**: any UI colour (or green, amber, red, blue) from a `wcp-theme` file on a card ([docs](docs/switches-and-logs.md#colour-theme)) | Emulator-tested |
-| **Dongle plugged in after start-up**, unplugged and plugged in again | Emulator-tested |
-| **Car off and back** (standby): access point and Bluetooth off to save battery, back on at power-on | Emulator-tested |
-| **SSH** into the radio from a laptop on the dongle's access point, keys only | Emulator-tested |
+| **Settings > System information**: a `Wireless CarPlay:330 Air <version>` row | Working in the car |
+| **Colour theme**: any UI colour (or green, amber, red, blue) from a `wcp-theme` file on a card ([docs](docs/switches-and-logs.md#colour-theme)) | Working in the car |
+| **Dongle plugged in after start-up**, unplugged and plugged in again | Working in the car |
+| **Car off and back** (standby): access point and Bluetooth off to save battery, back on at power-on | Working in the car |
+| **SSH** into the radio from a laptop on the dongle's access point, keys only | Working in the car |
 | **Safety**: an off switch on a card, and fallback to stock CarPlay after three failed starts | Working in the car |
 
-The "in the car" states are from SW0318. The SW0317 port uses the same code with its addresses re-derived, and is
-emulator-tested until it has run in the car ([docs/status.md](docs/status.md#sw0317)).
 Siri and navigation prompts use the same audio paths as calls and music but have not been confirmed in the car.
 Longer drives and short stops (standby) are still being tested. [docs/status.md](docs/status.md) has the detail
 and the known limits.
@@ -92,7 +90,6 @@ needed fixing on this radio.
 | Other parts or firmware versions | | | | Not supported: the build refuses any image whose SHA-256 differs from `config/pins.env` |
 
 SW0317 is the newer release despite its lower number (2020, kernel V19, SVP30.6), against SW0318's 2017 (V10, SVP30.3).
-The project was first built on SW0318, which ran in the car; that version is the git tag `sw0318-last`.
 
 ### The dongle
 
@@ -208,7 +205,7 @@ project's logs, the kernel messages (including the previous boot's), a state sna
 <p align="center">
   <img src="assets/emulator-screenshot.png" alt="The QEMU emulator's faceplate page: the radio's own FM screen inside a picture of the radio, its live console, and the USB devices attached to it" width="900">
   <br>
-  <em>The radio's own kernel and UI (here SW0318) in <a href="https://github.com/mofman/vw-rcd330-desay-b-version-qemu">vw-rcd330-desay-b-version-qemu</a>, with the dongle passed through.</em>
+  <em>The radio's own kernel and UI (here SW0317) in <a href="https://github.com/mofman/vw-rcd330-desay-b-version-qemu">vw-rcd330-desay-b-version-qemu</a>, with the dongle passed through.</em>
 </p>
 
 ```bash
