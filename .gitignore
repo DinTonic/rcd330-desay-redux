@@ -1,0 +1,18 @@
+# Firmware and anything derived from it must stay local.
+/firmware/*
+!/firmware/README.md
+/work/
+/out/
+*.bin
+*.bin.md5
+*.img
+*.ext4
+*.ko
+*.symvers
+*.symvers.*
+radio.symvers
+# Build outputs
+target/
+*.o
+__pycache__/
+.DS_Store

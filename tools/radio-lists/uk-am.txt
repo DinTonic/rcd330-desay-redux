@@ -1,0 +1,9 @@
+# AM (MW) stations for the radio (docs/radio-stations.md), frequencies in kHz. Copied to the card as radio/am/stations.txt.
+# freq | RDS name (unused on AM) | name | tile name | logo file
+1026 | | Downtown Radio     | Downtown  | Downtown-Radio.png
+909  | | BBC Radio 5 Live   | 5 Live    | BBC-Radio-5-Live.png
+693  | | BBC Radio 5 Live   | 5 Live    | BBC-Radio-5-Live.png
+1053 | | talkSPORT          | talkSPORT | talkSPORT.png
+1089 | | talkSPORT          | talkSPORT | talkSPORT.png
+1368 | | Manx Radio         | Manx      | Manx-AM.png
+810  | | BBC Radio Scotland | R Scotland | BBC-R-Scotland.png

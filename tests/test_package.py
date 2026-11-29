@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Offline checks of the generated image. usage: test_package.py STOCK.bin OUT_DIR"""
+import hashlib, os, re, struct, sys, tarfile, tempfile
+
+stock_path, out = sys.argv[1:3]
+image_path = os.path.join(out, os.path.basename(stock_path))
+fails = 0
+def check(name, ok, detail=""):
+    global fails
+    print(("ok   " if ok else "FAIL ") + name + ((" - " + str(detail)) if detail and not ok else ""))
+    fails += not ok
+
+def parts(d):
+    r = {}
+    for b in range(0x200, 0x200000, 0x200):
+        if struct.unpack_from("<I", d, b)[0] != 0x81488148:
+            break
+        off = struct.unpack_from("<I", d, b + 4)[0]; size = struct.unpack_from("<I", d, b + 0x28)[0]
+        r[d[b + 8:b + 0x48].split(b"\0")[0].decode()] = d[off:off + size]
+    return r
+
+stock = open(stock_path, "rb").read(); new = open(image_path, "rb").read()
+a, b = parts(stock), parts(new)
+check("same components", list(a) == list(b), list(b))
+check("only svp.bin differs", [k for k in a if a[k] != b[k]] == ["svp.bin"])
+md5 = open(image_path + ".md5").read().split()[0]
+check("md5 file matches", md5 == hashlib.md5(new).hexdigest())
+
+def members(blob):
+    with tempfile.NamedTemporaryFile() as f:
+        f.write(blob); f.flush()
+        with tarfile.open(f.name, "r:gz") as t:
+            return {m.name: (m, t.extractfile(m).read() if m.isreg() else None) for m in t}
+s, n = members(a["svp.bin"]), members(b["svp.bin"])
+changed = sorted(k for k in s if k in n and (s[k][1] != n[k][1] or s[k][0].mode != n[k][0].mode or s[k][0].uid != n[k][0].uid))
+check("only carplayservice replaced", changed == ["./bin/carplayservice"], changed)
+check("no stock member removed", not set(s) - set(n))
+extra = set(n) - set(s)
+check("all additions are under ./wcp", all(k.startswith("./wcp/") for k in extra), sorted(extra)[:5])
+check("stock service preserved byte for byte", n["./wcp/stock/carplayservice"][1] == s["./bin/carplayservice"][1])
+check("service wrapper is executable", n["./bin/carplayservice"][0].mode & 0o111 == 0o111 and n["./bin/carplayservice"][1].startswith(b"#!/bin/sh"))
+for name in ("cfg80211", "8821cu", "btusb", "rfcomm"):
+    d = n["./wcp/modules/%s.ko" % name][1]
+    check(name + " vermagic", b"vermagic=3.14.57 SMP preempt mod_unload modversions ARMv7 thumb2 p2v8 \0" in d)
+
+def elf(d):
+    if d[:5] != b"\x7fELF\x01": return None
+    machine = struct.unpack_from("<H", d, 18)[0]; phoff = struct.unpack_from("<I", d, 28)[0]
+    size, count = struct.unpack_from("<HH", d, 42)
+    types = [struct.unpack_from("<I", d, phoff + i * size)[0] for i in range(count)]
+    return machine, types
+for name in ("wcpd", "hostapd", "rtk-btfw", "wcp-eject", "dropbearmulti"):
+    e = elf(n["./wcp/bin/" + name][1])
+    check(name + " is a static ARM program", bool(e) and e[0] == 40 and 3 not in e[1] and 2 not in e[1], e)
+# The radio program loads libwcp-radio.so in place of libGeneralCtrls-kanzi.so (docs/radio-stations.md): without that need the
+# radio app would start without its UI library.
+check("libwcp-radio.so loads libGeneralCtrls-kanzi.so", b"libGeneralCtrls-kanzi.so\0" in n["./wcp/libwcp-radio.so"][1])
+# The Settings app loads libwcp-info.so the same way (src/libwcp-info/wcp_info.c).
+check("libwcp-info.so loads libGeneralCtrls-kanzi.so", b"libGeneralCtrls-kanzi.so\0" in n["./wcp/libwcp-info.so"][1])
+check("version file for System information", re.fullmatch(rb"[0-9A-Za-z.\-_() ]{1,40}\n", n["./wcp/version"][1]) is not None,
+      n["./wcp/version"][1])
+check("no test helper in the payload", not any(("fake" in k.lower()) for k in extra), sorted(k for k in extra if "fake" in k.lower()))
+for libname in ("libwcp-carplay.so", "libwcp-appconnect.so", "libwcp-radio.so", "libwcp-info.so"):
+    lib = n["./wcp/" + libname][1]
+    e = elf(lib)
+    check(libname + " is a dynamic ARM library", bool(e) and e[0] == 40 and 2 in e[1])
+    vers = sorted({tuple(map(int, v.split("."))) for v in re.findall(rb"GLIBC_([0-9.]+)\0", lib) for v in [v.decode()]})
+    check(libname + " needs no newer glibc than the radio", bool(vers) and vers[-1] <= tuple(map(int, os.environ.get("RADIO_GLIBC", "2.15").split("."))), vers)
+for f in ("wcp.conf", "wcp-init", "wcp-hotplug", "firmware/rtl8821c_fw.bin", "firmware/rtl8821c_config.bin",
+          "res/wcp-list-N.png", "res/wcp-list-P.png", "res/wcp-del-N.png", "res/wcp-del-P.png"):
+    check("present: " + f, "./wcp/" + f in n)
+print("RESULT", "PASS" if not fails else "FAIL")
+sys.exit(bool(fails))

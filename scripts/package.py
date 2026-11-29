@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Assemble the /svp payload and a stock-format update image. It writes only under OUT."""
+import hashlib, os, shutil, struct, subprocess, sys, tarfile
+
+fw, svp, stage, out = sys.argv[1:5]
+ROOT = "/p"
+payload = out + "/payload"
+shutil.rmtree(payload, ignore_errors=True)
+os.makedirs(payload + "/bin")
+wcp = payload + "/wcp"
+for sub in ("bin", "modules", "firmware", "stock"):
+    os.makedirs(wcp + "/" + sub)
+
+def put(src, dst, mode=0o755):
+    shutil.copyfile(src, dst)
+    os.chmod(dst, mode)
+
+put(ROOT + "/src/boot/carplayservice", payload + "/bin/carplayservice")
+put(ROOT + "/src/boot/wcp-init", wcp + "/wcp-init")
+put(ROOT + "/src/boot/wcp.conf", wcp + "/wcp.conf", 0o644)
+put(ROOT + "/src/boot/wcp-hotplug", wcp + "/wcp-hotplug")
+put(stage + "/libwcp-carplay.so", wcp + "/libwcp-carplay.so")
+put(stage + "/libwcp-appconnect.so", wcp + "/libwcp-appconnect.so")
+put(stage + "/libwcp-radio.so", wcp + "/libwcp-radio.so")
+put(stage + "/libwcp-info.so", wcp + "/libwcp-info.so")
+# The version Settings > System information shows (scripts/common.sh, src/libwcp-info/wcp_info.c).
+version = os.environ.get("WCP_VERSION", "dev")
+if not version or len(version) > 40 or any(not (c.isascii() and (c.isalnum() or c in ".-_() ")) for c in version):
+    sys.exit("WCP_VERSION %r: letters, digits and . - _ ( ) only, at most 40" % version)
+with open(wcp + "/version", "w") as f:
+    f.write(version + "\n")
+os.chmod(wcp + "/version", 0o644)
+for sub, mode in (("bin", 0o755), ("modules", 0o644), ("firmware", 0o644)):
+    for name in sorted(os.listdir(stage + "/" + sub)):
+        put(stage + "/" + sub + "/" + name, wcp + "/" + sub + "/" + name, mode)
+# App-Connect's Phones button icon: the radio's station-list icon, copied from this firmware's radio app
+# (tools/radio_icons.py; docs/how-it-works.md). app-pkg.bin is found as in scripts/extract_firmware.py.
+os.makedirs(wcp + "/res")
+fwdata = open(fw, "rb").read()
+for h in (0x200, 0x400, 0x600, 0x800):
+    if fwdata[h + 8:h + 40].split(b"\0")[0] == b"app-pkg.bin":
+        off, size = struct.unpack_from("<I", fwdata, h + 4)[0], struct.unpack_from("<I", fwdata, h + 0x28)[0]
+        with open(stage + "/app-pkg.bin", "wb") as f:
+            f.write(fwdata[off:off + size])
+del fwdata
+subprocess.run(["python3", "-I", ROOT + "/tools/radio_icons.py", stage + "/app-pkg.bin", wcp + "/res"], check=True,
+               stdout=subprocess.DEVNULL)
+os.remove(stage + "/app-pkg.bin")
+subprocess.run(["python3", "-I", ROOT + "/tools/popup_art.py", wcp + "/res"], check=True)  # the pop-up's rows
+for name in os.listdir(wcp + "/res"):
+    os.chmod(wcp + "/res/" + name, 0o644)
+with tarfile.open(svp, "r:gz") as t, open(wcp + "/stock/carplayservice", "wb") as f:
+    shutil.copyfileobj(t.extractfile("./bin/carplayservice"), f)
+os.chmod(wcp + "/stock/carplayservice", 0o755)
+
+args = ["python3", "-I", ROOT + "/tools/svp_inject.py", svp, stage + "/svp.new.bin",
+        "--replace", "./bin/carplayservice=" + payload + "/bin/carplayservice"]
+files = []
+for d, _, names in os.walk(wcp):
+    for n in sorted(names):
+        p = os.path.join(d, n)
+        files.append("./" + os.path.relpath(p, payload))
+        args += ["--add", files[-1] + "=" + p]
+subprocess.run(args, check=True, stdout=subprocess.DEVNULL)
+image = out + "/" + os.path.basename(fw)
+subprocess.run(["python3", "-I", ROOT + "/tools/desay_repack.py", fw, image, "svp.bin=" + stage + "/svp.new.bin"],
+               check=True, stdout=subprocess.DEVNULL)
+
+def sha(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+for helper in ("fake-mfi.so", "libwcp-fake-tuner.so"):  # emulator test helpers, beside the image, never in it
+    if os.path.exists(stage + "/test/" + helper):
+        os.makedirs(out + "/test", exist_ok=True)
+        shutil.copyfile(stage + "/test/" + helper, out + "/test/" + helper)
+
+added = sum(os.path.getsize(os.path.join(payload, f[2:])) for f in files)
+mbr = open(os.path.dirname(svp) + "/mbr.bin", "rb").read()
+svp_partition = struct.unpack_from("<I", mbr, 446 + 16 + 12)[0] * 512
+with tarfile.open(stage + "/svp.new.bin", "r:gz") as t:
+    svp_used = sum(m.size for m in t if m.isreg())
+if svp_used > svp_partition * 0.8:
+    sys.exit("/svp payload is too large for its partition")
+
+lines = ["# Build manifest", "",
+    "**HARDWARE-UNVERIFIED CANDIDATE. It has never run on a radio. Do not treat it as working or safe to flash.**", "",
+    "Installing it through the stock updater would also rewrite the boot components it contains and format",
+    "`/svp` and `/storage`. There is no proven recovery path without serial access.", "",
+    "- Base image SHA-256: `%s`" % sha(fw), "- Candidate SHA-256: `%s`" % sha(image),
+    "- Component changed: `svp.bin` only", "- Uncompressed `/svp` growth: %d bytes" % (added + os.path.getsize(payload + "/bin/carplayservice") - os.path.getsize(wcp + "/stock/carplayservice")),
+    "- `/svp` file data: %d bytes; partition 2 in the stock `mbr.bin`: %d bytes" % (svp_used, svp_partition), "",
+    "## Changed members", "", "| Member | SHA-256 |", "|---|---|",
+    "| `./bin/carplayservice` (replaced) | `%s` |" % sha(payload + "/bin/carplayservice")]
+lines += ["| `%s` (added) | `%s` |" % (f, sha(os.path.join(payload, f[2:]))) for f in sorted(files)]
+lines += ["", "## Not tested", "",
+    "Kernel module loading, the USB dongle, Bluetooth and Wi-Fi radio operation, MFi authentication over",
+    "Bluetooth, iPhone acceptance, video and audio over Wi-Fi, the update process and recovery.", ""]
+open(out + "/MANIFEST.md", "w").write("\n".join(lines))
+print("packaged", image, "with", len(files), "added files")

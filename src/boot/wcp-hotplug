@@ -1,0 +1,39 @@
+#!/bin/sh
+# Run by udev, through the rule wcp-init writes to RAM at each start (see hotplug_rule in wcp-init), for a
+# USB disk whose parent USB device is the Wi-Fi dongle's driver disk (WCP_USB_CDROM_IDS, normally 0bda:1a2b).
+# That rule makes this script the only program udev runs for that one event (RUN=, read last), so the
+# radio never mounts the driver disk and never shows "Loading USB..." for it. This script only ejects the
+# disk; the dongle then comes back with its Wi-Fi and Bluetooth ID, and wcp-init brings it up.
+#
+# It acts on nothing else: it checks the USB ID again itself, and the SD card slot (mmcblk) has no USB
+# parent, so neither the rule nor this script can match it.
+W=/svp/wcp
+D=/storage/data/wcp
+R=/tmp/run/wcp
+. "$W/wcp.conf"
+[ -f "$D/wcp.conf" ] && . "$D/wcp.conf"
+mkdir -p "$R" 2>/dev/null
+log() { read -r up _ < /proc/uptime; echo "[$up] [wcp-hotplug] $*" >> "$D/wcp.log"; }
+
+d=/sys$DEVPATH
+while [ "$d" != /sys ] && [ ! -r "$d/idVendor" ]; do d=${d%/*}; done
+[ -r "$d/idVendor" ] || { log "no USB parent for $DEVPATH; left alone"; exit 0; }
+id="$(cat "$d/idVendor"):$(cat "$d/idProduct")"
+case " $WCP_USB_CDROM_IDS " in
+*" $id "*) ;;
+*) log "$id at ${d##*/} is not the dongle's driver disk; left alone"; exit 0 ;;
+esac
+
+# Once per plug-in (the USB device number changes with each one): a disk with a partition table sends an
+# event for the disk and one per partition. wcp-init's own eject at start-up uses the same lock.
+k="$R/eject-${d##*/}-$(cat "$d/devnum" 2>/dev/null)"
+[ "$(cat "$k.tries" 2>/dev/null || echo 0)" -lt 3 ] || exit 0
+mkdir "$k" 2>/dev/null || exit 0
+if "$W/bin/wcp-eject" "$d" >> "$D/wcp.log" 2>&1; then
+    log "driver disk $id at ${d##*/} (${DEVNAME:-$DEVPATH}) kept from the radio and ejected"
+else
+    # A failed eject releases the lock, so wcp-init's 3-second check tries again (3 tries in all).
+    echo $(( $(cat "$k.tries" 2>/dev/null || echo 0) + 1 )) > "$k.tries"; rmdir "$k"
+    log "driver disk $id at ${d##*/} (${DEVNAME:-$DEVPATH}) kept from the radio; eject failed (try $(cat "$k.tries") of 3)"
+fi
+exit 0

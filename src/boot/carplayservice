@@ -1,0 +1,48 @@
+#!/bin/sh
+# Replaces /svp/bin/carplayservice. Any doubt means the unmodified stock service runs.
+W=/svp/wcp
+D=/storage/data/wcp
+S=$W/stock/carplayservice
+MAX=3
+. "$W/wcp.conf" 2>/dev/null && MAX=${WCP_MAX_BOOT_FAILS:-3}
+[ -f "$D/wcp.conf" ] && . "$D/wcp.conf" 2>/dev/null && MAX=${WCP_MAX_BOOT_FAILS:-3}  # local overrides, as wcp-init reads them
+
+stock() { exec "$S" "$@"; }
+
+# Card switches must keep working even when the feature is off or has fallen back to stock.
+mkdir -p "$D" /tmp/run/wcp 2>/dev/null
+[ -e "$W/wcp-init" ] && /bin/sh "$W/wcp-init" cards </dev/null >/dev/null 2>&1 &
+
+[ -e "$D/wcp-off" ] && stock "$@"
+for f in "$W/wcp-init" "$W/libwcp-carplay.so" "$W/bin/wcpd"; do
+    [ -e "$f" ] || stock "$@"
+done
+mkdir -p "$D" /tmp/run/wcp 2>/dev/null || stock "$@"
+fails=$(cat "$D/failcount" 2>/dev/null)
+case "$fails" in ''|*[!0-9]*) fails=0 ;; esac
+[ "$fails" -ge "$MAX" ] && stock "$@"
+echo $((fails + 1)) > "$D/failcount" 2>/dev/null || stock "$@"
+# Commit the count before anything else starts: a kernel crash soon after boot must not lose it.
+sync
+
+# Start this run's logs fresh, keeping earlier ones, before anything writes to them.
+/bin/sh "$W/wcp-init" rotate </dev/null >/dev/null 2>&1
+# Before App-Connect can start: it is started on demand, after the services.
+/bin/sh "$W/wcp-init" appconnect </dev/null >/dev/null 2>&1
+# The radio app's station names and logos (docs/radio-stations.md); also before the radio app starts.
+/bin/sh "$W/wcp-init" radio </dev/null >/dev/null 2>&1
+# Settings > System information's 330 Air row; also before Settings starts.
+/bin/sh "$W/wcp-init" info </dev/null >/dev/null 2>&1
+/bin/sh "$W/wcp-init" </dev/null >/dev/null 2>&1 &
+# With wcp-debug on, the stock service's full output (AirPlay session, audio and mode changes; syslog gets
+# only part of it) goes to a capped log that is copied to the card: --debug-output console writes to stdout.
+if [ -e "$D/debug.flag.ours" ]; then
+    n=$#; prev=
+    for a in "$@"; do
+        [ "$prev" = --debug-output ] && a=console
+        set -- "$@" "$a"; prev=$a
+    done
+    shift "$n"
+    exec >>"$D/carplayservice.log" 2>&1
+fi
+WCP_ENABLED=1 WCP_MAX_FPS="${WCP_MAX_FPS:-}" LD_PRELOAD="$W/libwcp-carplay.so${LD_PRELOAD:+:$LD_PRELOAD}" exec "$S" "$@"

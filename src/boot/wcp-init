@@ -1,0 +1,804 @@
+#!/bin/sh
+# Brings up the dongle, access point and wcpd. Failure here leaves stock CarPlay running.
+W=/svp/wcp
+D=/storage/data/wcp
+R=/tmp/run/wcp
+export PATH=$W/bin:/sbin:/usr/sbin:/bin:/usr/bin:/svp/bin
+. "$W/wcp.conf"
+[ -f "$D/wcp.conf" ] && . "$D/wcp.conf"
+mkdir -p "$D" "$R"
+
+# Empty files at the root of an SD card or USB stick. Only these names are looked at, plus
+# wcp-ssh-key.pub (public keys for SSH, checked line by line) and wcp-theme (one colour, first line only); nothing on
+# the card is run.
+# wcp-off wins over wcp-on and takes effect at the next start.
+# SW0317's udev mount.sh puts the first partition of a card or stick with several in a folder of its own
+# (sdcard0/p1, usbstorage1/p1; SW0318 had sdcard0p1, usbstorage1p1), and mounts them all read-only (-r).
+MEDIA="/media/sdcard0 /media/sdcard0/p1 /media/sdcard1 /media/hub_sdcard0 /media/hub_sdcard1
+       /media/usbstorage0 /media/usbstorage1 /media/usbstorage1/p1 /media/usbstorage2 /media/usbstorage2/p1
+       /media/hub_usbstorage0 /media/hub_usbstorage1 /media/hub_usbstorage2"
+
+# Logs on /storage. Each file is capped: the first WCP_LOG_CAP_KB of a start is kept as .first, the
+# latest as .prev plus the live file. At the next start the three are merged into .1 (first part plus the
+# end), and wcp.log also keeps .2. Worst case for everything together is about 3 MB with the default cap.
+LOGS="wcp.log carplay.log hostapd.log carplayservice.log ssh.log appconnect.log radio.log info.log"
+CAP=$((${WCP_LOG_CAP_KB:-128} * 1024))
+# carplayservice.log (the stock service's own output, only while wcp-debug is on) is far chattier.
+cap_of() { case $1 in carplayservice.log) echo $((CAP * 8)) ;; *) echo "$CAP" ;; esac; }
+MIN_FREE=${WCP_LOG_MIN_FREE_KB:-20480}
+KMSG_CAP=262144
+
+size() { stat -c %s "$1" 2>/dev/null || echo 0; }
+
+# The dongle plugged in after start-up. Its driver disk (WCP_USB_CDROM_IDS) would be mounted by the radio's
+# udev rules ("Loading USB...", then "No playable files"). A rule of ours matches only a USB disk whose parent
+# USB device has one of those IDs. Its file name sorts after all of the radio's rule files, and its RUN=
+# (plain assignment) empties the list of programs to run for that event and leaves only wcp-hotplug, which
+# ejects the disk: the radio's mount.sh and usb-if.sh udisk queued before it never run, so no mount and no
+# "usb storage" message. Checked in the emulator with the radio's udev 182, which ignores OPTIONS="last_rule"
+# and does not stop later RUN+= after a RUN:= (both tried; the radio's scripts still ran).
+UDEV_RUN=$( [ -f /etc/udev/udev.conf ] && . /etc/udev/udev.conf; echo "${udev_run:-/run/udev}" )
+RULE=$UDEV_RUN/rules.d/zz-wcp-dongle-disk.rules  # after usb-if.rules, the radio's last
+note() { read -r up _ < /proc/uptime; echo "[$up] [wcp-init] $*" >> "$D/wcp.log"; }
+
+hotplug_wanted() {
+    [ "${WCP_HOTPLUG:-1}" = 1 ] && [ -n "$WCP_USB_CDROM_IDS" ] && [ ! -e "$D/wcp-off" ] && [ ! -e "$D/hotplug-off" ]
+}
+
+hotplug_rule_off() {
+    [ -e "$RULE" ] || return 0
+    rm -f "$RULE"
+    udevadm control --reload 2>/dev/null
+    note "driver-disk rule removed ($1)"
+}
+
+hotplug_rule_on() {
+    rules=
+    for id in $WCP_USB_CDROM_IDS; do
+        # Exactly vvvv:pppp in lower-case hex, so nothing broader can ever end up in the rule.
+        case $id in
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+        *) note "driver-disk rule: ignored malformed ID '$id'"; continue ;;
+        esac
+        rules="${rules}ACTION==\"add\", SUBSYSTEM==\"block\", KERNEL==\"sd*\", ATTRS{idVendor}==\"${id%:*}\", ATTRS{idProduct}==\"${id#*:}\", RUN=\"/bin/sh $W/wcp-hotplug\"
+"
+    done
+    [ -n "$rules" ] || return 1
+    mkdir -p "${RULE%/*}" || return 1
+    { echo "# Written by $W/wcp-init at start-up; RAM only. Matches only the Wi-Fi dongle's driver disk."
+      printf '%s' "$rules"; } > "$RULE.tmp" && mv -f "$RULE.tmp" "$RULE" || { rm -f "$RULE.tmp"; return 1; }
+    udevadm control --reload
+}
+
+# Called by the wrapper before anything of this start writes a log.
+rotate_logs() {
+    for f in $LOGS; do
+        p=$D/$f
+        [ -e "$p" ] || [ -e "$p.first" ] || continue
+        [ "$f" = wcp.log ] && [ -e "$p.1" ] && mv -f "$p.1" "$p.2"
+        if [ -e "$p.first" ]; then
+            { cat "$p.first"; echo "[wcp] ---- middle of this log left out to save space ----"
+              cat "$p.prev" "$p" 2>/dev/null | tail -c $((CAP / 2)); } > "$p.1"
+        else
+            head -c "$CAP" "$p" > "$p.1"
+        fi
+        rm -f "$p" "$p.first" "$p.prev"
+    done
+    sync
+}
+[ "$1" = rotate ] && { rotate_logs; exit 0; }
+
+# Writers append, so emptying a live file is safe while it is open.
+cap_logs() {
+    for f in $LOGS; do
+        p=$D/$f c=$(cap_of "$f")
+        [ "$(size "$p")" -gt "$c" ] || continue
+        if [ -e "$p.first" ]; then tail -c "$c" "$p" > "$p.prev"; else head -c "$c" "$p" > "$p.first"; fi
+        : > "$p"
+    done
+}
+
+space_low() {
+    set -- $(df -k "$D" 2>/dev/null | tail -n 1)
+    [ -n "$4" ] && [ "$4" -lt "$MIN_FREE" ]
+}
+
+trim_logs() {
+    for f in $LOGS; do : > "$D/$f" 2>/dev/null; rm -f "$D/$f.prev" "$D/$f.2"; done
+    rm -f "$D/kmsg.prev.txt"
+    echo "[wcp] /storage is nearly full; logs are being emptied" >> "$D/wcp.log"
+}
+
+# The kernel log is lost on a crash or reboot, so keep a copy on /storage while it changes. Often in the
+# first 10 minutes, then at most every 2 minutes to limit flash writes.
+kmsg_snapshot() {
+    [ "$n" -lt 300 ] || [ $((n % 60)) -eq 0 ] || return
+    k=$(dmesg 2>/dev/null | tail -n 1)
+    [ "$k" = "$kmsg_last" ] && return
+    kmsg_last=$k
+    dmesg 2>/dev/null | tail -c "$KMSG_CAP" > "$D/kmsg.tmp" && mv -f "$D/kmsg.tmp" "$D/kmsg.txt"
+}
+
+state() {
+    echo "== uptime"; cat /proc/uptime
+    echo "== modules"; lsmod
+    echo "== interfaces"; ip addr
+    echo "== wifi"; iw dev
+    echo "== bluetooth"; hciconfig -a
+    echo "== dhcp leases"; [ -e "$R/udhcpd.leases" ] && dumpleases -f "$R/udhcpd.leases"
+    echo "== processes"; ps
+    echo "== memory"; free
+    echo "== storage"; df -k
+}
+
+# SSH into the radio from a laptop on the dongle's access point. Our own static dropbear (2024.86, built
+# with config/dropbear-authkeys-dir.patch), listening only on the access point's address. Public keys
+# only, no passwords; root, as the radio has no other login. Keys come from wcp-ssh-key.pub on a card and
+# are kept in $D/ssh/authorized_keys. Off switches: WCP_SSH=0, or a wcp-ssh-off file on a card (stops it
+# at once).
+SSHD="$W/bin/dropbearmulti"
+
+ssh_import_key() { # FILE on a card
+    [ "$(size "$1")" -le 8192 ] || { note "ssh: $1 is larger than 8 KB; ignored"; return; }
+    mkdir -p "$D/ssh" && chmod 700 "$D/ssh"
+    # Only plain public key lines: no options (command=, from=, ...), at most 8 keys.
+    tr -d '\r' < "$1" | grep -E '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)) [A-Za-z0-9+/]+=*( [^ ].*)?$' |
+        head -n 8 > "$D/ssh/authorized_keys.new"
+    if [ ! -s "$D/ssh/authorized_keys.new" ]; then
+        rm -f "$D/ssh/authorized_keys.new"
+        [ -e "$R/ssh-key-bad" ] || { note "ssh: $1 has no usable public key"; : > "$R/ssh-key-bad"; }
+    elif cmp -s "$D/ssh/authorized_keys.new" "$D/ssh/authorized_keys"; then
+        rm -f "$D/ssh/authorized_keys.new"
+    else
+        chmod 600 "$D/ssh/authorized_keys.new" && mv -f "$D/ssh/authorized_keys.new" "$D/ssh/authorized_keys"
+        rm -f "$R/ssh-key-bad"; sync
+        note "ssh: $(grep -c . "$D/ssh/authorized_keys") key(s) installed from $1"
+    fi
+}
+
+ssh_stop() {
+    [ -f "$R/ssh-loop.pid" ] || return 0
+    kill "$(cat "$R/ssh-loop.pid")" 2>/dev/null
+    [ -f "$R/dropbear.pid" ] && kill "$(cat "$R/dropbear.pid")" 2>/dev/null
+    rm -f "$R/ssh-loop.pid" "$R/dropbear.pid"
+    note "ssh: stopped ($1)"
+}
+
+ssh_start() {
+    [ "${WCP_SSH:-1}" = 1 ] || { log "ssh: turned off in wcp.conf"; return 0; }
+    [ -e "$D/ssh-off" ] && { log "ssh: turned off (wcp-ssh-off)"; return 0; }
+    [ -x "$SSHD" ] || { log "ssh: $SSHD missing"; return 0; }
+    mkdir -p "$D/ssh" && chmod 700 "$D/ssh"
+    if [ ! -s "$D/ssh/host_ed25519" ]; then
+        "$SSHD" dropbearkey -t ed25519 -f "$D/ssh/host_ed25519" >/dev/null 2>&1 || { log "ssh: host key not created"; return 0; }
+        sync
+    fi
+    "$SSHD" dropbearkey -y -f "$D/ssh/host_ed25519" 2>/dev/null | grep -E '^(ssh-|Fingerprint)' > "$D/ssh/host_key.txt"
+    (
+        n=0
+        while [ "$n" -lt 5 ] && [ ! -e "$D/ssh-off" ]; do
+            # -F foreground, -E log to stderr, -s no password logins, -p only the access point's address.
+            "$SSHD" dropbear -F -E -s -r "$D/ssh/host_ed25519" -p "$WCP_IP:22" -P "$R/dropbear.pid" >> "$D/ssh.log" 2>&1
+            n=$((n + 1)); sleep 5
+        done
+    ) </dev/null &
+    echo $! > "$R/ssh-loop.pid"
+    step "ssh: listening on $WCP_IP:22 for root, $(grep -c . "$D/ssh/authorized_keys" 2>/dev/null || echo 0) key(s)"
+}
+
+copy_logs() {
+    t="$1/wcp-logs"
+    for f in $LOGS; do
+        for s in "" .first .prev .1 .2; do
+            if [ -f "$D/$f$s" ]; then cp -f "$D/$f$s" "$t/"; else rm -f "$t/$f$s"; fi
+        done
+    done
+    for f in failcount; do [ -f "$D/$f" ] && cp -f "$D/$f" "$t/"; done
+    # How to reach the radio from a laptop: its access point's name and password, and SSH. Asked for on
+    # 21 November 2026; WCP_LOG_WIFI=0 in /storage/data/wcp/wcp.conf leaves the password off the card.
+    if [ "${WCP_LOG_WIFI:-1}" = 1 ] && [ -s "$D/ap.secret" ]; then
+        ( . "$D/ap.secret"
+          echo "Wi-Fi network:  $WCP_SSID"
+          echo "Wi-Fi password: $WCP_PSK"
+          echo "Radio address:  $WCP_IP (while the dongle's access point is up; 5 GHz, channel $WCP_CHANNEL)"
+          echo "SSH:            ssh -i YOUR_PRIVATE_KEY root@$WCP_IP"
+          echo "                (keys from wcp-ssh-key.pub on a card; installed: $(grep -c . "$D/ssh/authorized_keys" 2>/dev/null || echo 0))"
+          [ -e "$D/ssh-off" ] && echo "                SSH is turned off (wcp-ssh-off); wcp-ssh-on turns it on from the next start"
+          [ -s "$D/ssh/host_key.txt" ] && { echo "SSH host key of this radio:"; cat "$D/ssh/host_key.txt"; }
+        ) > "$t/wifi.txt" 2>/dev/null
+    else
+        rm -f "$t/wifi.txt"
+    fi
+    if [ -f "$RULE" ]; then cp -f "$RULE" "$t/udev-rule.txt"; else rm -f "$t/udev-rule.txt"; fi
+    if [ -f "$D/kmsg.prev.txt" ]; then cp -f "$D/kmsg.prev.txt" "$t/dmesg.prev.txt"; else rm -f "$t/dmesg.prev.txt"; fi
+    dmesg > "$t/dmesg.tmp" 2>/dev/null && mv -f "$t/dmesg.tmp" "$t/dmesg.txt"
+    # The /storage copy too: on one radio run dmesg.txt on the card stopped at 6 s while wcp.log went on.
+    [ -f "$D/kmsg.txt" ] && cp -f "$D/kmsg.txt" "$t/dmesg.saved.txt"
+    # The stock services' own logs, when the stock debug switch is on (wcp-debug, below): they go to syslogd's
+    # /var/log/messages (RAM only, 5 MB per file, lost at power off) with the kernel's messages.
+    for f in /var/log/messages /var/log/messages.0; do
+        [ -f "$f" ] || continue
+        mkdir -p "$t/stock" 2>/dev/null && tail -c 2097152 "$f" > "$t/stock/${f##*/}.txt"
+    done
+    if [ -f "$R/state.txt" ]; then cp -f "$R/state.txt" "$t/"; else rm -f "$t/state.txt"; fi
+    for d in /sys/bus/usb/devices/*; do
+        [ -r "$d/idVendor" ] && echo "${d##*/} $(cat "$d/idVendor"):$(cat "$d/idProduct") $(cat "$d/product" 2>/dev/null)"
+    done > "$t/usb.txt" 2>/dev/null
+    # A stuck driver can make iw or hciconfig hang, so this runs on its own and is skipped while busy. It writes to
+    # RAM, and the next copy takes it to the card: the card may be read-only again by the time it finishes.
+    if ! { [ -f "$R/state.pid" ] && kill -0 "$(cat "$R/state.pid")" 2>/dev/null; }; then
+        ( state > "$R/state.tmp" 2>&1 && mv -f "$R/state.tmp" "$R/state.txt" ) &
+        echo $! > "$R/state.pid"
+    fi
+    sync
+}
+
+# card_ro MOUNTPOINT: true when MOUNTPOINT is mounted read-only, as SW0317 mounts every card and stick.
+card_ro() {
+    while read -r _ mp _ o _; do
+        [ "$mp" = "$1" ] && case ",$o," in *,ro,*) return 0 ;; esac
+    done < /proc/mounts
+    return 1
+}
+# copy_logs_to MOUNTPOINT: copy_logs, on a read-only card made writable for the copy and read-only again after it.
+# Nothing else on the card is written. If the remount is refused, that card gets no logs (noted once per boot).
+copy_logs_to() {
+    k=$R/card-ro$(echo "$1" | tr / _)
+    if card_ro "$1"; then
+        [ -e "$k" ] && return
+        if ! mount -o remount,rw "$1" 2>/dev/null; then
+            : > "$k"; note "cards: $1 is read-only and was not made writable; no logs on it"; return
+        fi
+        copy_logs "$1"
+        mount -o remount,ro "$1" 2>/dev/null || note "cards: $1 could not be made read-only again"
+    else
+        copy_logs "$1"
+    fi
+}
+
+watch_cards() {
+    # One watcher per boot, even if the service is restarted.
+    [ -f "$R/cards.pid" ] && kill -0 "$(cat "$R/cards.pid")" 2>/dev/null && return
+    echo $$ > "$R/cards.pid"
+    b=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+    if [ "$b" != "$(cat "$D/kmsg.boot" 2>/dev/null)" ]; then
+        [ -f "$D/kmsg.txt" ] && mv -f "$D/kmsg.txt" "$D/kmsg.prev.txt"
+        echo "$b" > "$D/kmsg.boot"
+    fi
+    n=0; sig=; kmsg_last=
+    while :; do
+        tick=; changed=
+        if [ $((n % 5)) -eq 0 ]; then # every 10 seconds
+            tick=1
+            if space_low; then trim_logs; else cap_logs; kmsg_snapshot; fi
+            sync
+            new=$(ls -ln "$D" 2>/dev/null)
+            [ "$new" != "$sig" ] && { sig=$new; changed=1; }
+        fi
+        for m in $MEDIA; do
+            [ -d "$m" ] || continue
+            if [ -e "$m/wcp-off" ]; then
+                [ -e "$D/wcp-off" ] || { : > "$D/wcp-off"; sync; }
+            elif [ -e "$m/wcp-on" ] && [ -e "$D/wcp-off" -o -s "$D/failcount" ]; then
+                rm -f "$D/wcp-off"; echo 0 > "$D/failcount"; sync
+            fi
+            # The driver-disk rule alone. Off takes effect at once; on from the next start.
+            if [ -e "$m/wcp-hotplug-off" ]; then
+                [ -e "$D/hotplug-off" ] || { : > "$D/hotplug-off"; sync; }
+            elif [ -e "$m/wcp-hotplug-on" ] && [ -e "$D/hotplug-off" ]; then
+                rm -f "$D/hotplug-off"; sync
+            fi
+            # App-Connect name and Phones button (docs/how-it-works.md): off unless turned on (WCP_APPCONNECT=1 or wcp-appconnect-on);
+            # either switch takes effect from the next start of the radio.
+            if [ -e "$m/wcp-appconnect-off" ]; then
+                [ -e "$D/appconnect-off" ] && [ ! -e "$D/appconnect-on" ] ||
+                    { : > "$D/appconnect-off"; rm -f "$D/appconnect-on"; sync; }
+            elif [ -e "$m/wcp-appconnect-on" ] && { [ ! -e "$D/appconnect-on" ] || [ -e "$D/appconnect-off" ] ||
+                    [ "$(cat "$D/appconnect-fails" 2>/dev/null)" != 0 ]; }; then
+                : > "$D/appconnect-on"; rm -f "$D/appconnect-off"; echo 0 > "$D/appconnect-fails"; sync
+            fi
+            # Radio station names and logos (docs/radio-stations.md): on unless turned off (WCP_RADIO=0 or wcp-radio-off); either
+            # switch takes effect from the next start of the radio. wcp-radio-on also clears its crash counter.
+            if [ -e "$m/wcp-radio-off" ]; then
+                [ -e "$D/radio-off" ] && [ ! -e "$D/radio-on" ] || { : > "$D/radio-off"; rm -f "$D/radio-on"; sync; }
+            elif [ -e "$m/wcp-radio-on" ] && { [ ! -e "$D/radio-on" ] || [ -e "$D/radio-off" ] ||
+                    [ "$(cat "$D/radio-fails" 2>/dev/null)" != 0 ]; }; then
+                : > "$D/radio-on"; rm -f "$D/radio-off"; echo 0 > "$D/radio-fails"; sync
+            fi
+            # The 330 Air row in Settings > System information (docs/how-it-works.md): the same, from the next start of
+            # Settings. wcp-info-on also clears its crash counter.
+            if [ -e "$m/wcp-info-off" ]; then
+                [ -e "$D/info-off" ] && [ ! -e "$D/info-on" ] || { : > "$D/info-off"; rm -f "$D/info-on"; sync; }
+            elif [ -e "$m/wcp-info-on" ] && { [ ! -e "$D/info-on" ] || [ -e "$D/info-off" ] ||
+                    [ "$(cat "$D/info-fails" 2>/dev/null)" != 0 ]; }; then
+                : > "$D/info-on"; rm -f "$D/info-off"; echo 0 > "$D/info-fails"; sync
+            fi
+            # The UI colour theme (docs/switches-and-logs.md): a wcp-theme file holding a colour as rrggbb (#4BA82E or
+            # 4ba82e), a name (amber, red, blue, green), or auto for the car coding's colour. Only its first line is
+            # read. Kept in $D/theme, so it stays with the card out; libwcp-carplay applies it within 2 seconds.
+            if [ -f "$m/wcp-theme" ]; then
+                t=$(head -n 1 "$m/wcp-theme" 2>/dev/null | head -c 32 | tr -d ' \t\r#' | tr 'A-Z' 'a-z')
+                case $t in
+                auto|off|stock) t=auto ;;
+                amber) t=ffbe00 ;; red) t=e90000 ;; blue) t=1e28ff ;; green) t=4ba82e ;;
+                [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+                *) [ -e "$R/theme-bad" ] || { : > "$R/theme-bad"; note "theme: $m/wcp-theme is not rrggbb, a name or auto; ignored"; }; t= ;;
+                esac
+                if [ -n "$t" ] && [ "$t" != "$(cat "$D/theme" 2>/dev/null)" ]; then
+                    echo "$t" > "$D/theme.tmp" && mv -f "$D/theme.tmp" "$D/theme"; sync; rm -f "$R/theme-bad"
+                    note "theme: $t from $m/wcp-theme"
+                fi
+            fi
+            # SSH: off stops it at once; on from the next start. Keys are checked every 10 seconds.
+            if [ -e "$m/wcp-ssh-off" ]; then
+                [ -e "$D/ssh-off" ] || { : > "$D/ssh-off"; sync; }
+            elif [ -e "$m/wcp-ssh-on" ] && [ -e "$D/ssh-off" ]; then
+                rm -f "$D/ssh-off"; sync
+            fi
+            [ -n "$tick" ] && [ -f "$m/wcp-ssh-key.pub" ] && ssh_import_key "$m/wcp-ssh-key.pub"
+            # The stock debug switch: /svp/etc/func_env.sh reads /storage/data/debug.flag at boot and starts
+            # every stock service with --debug-output kmsg, so their logs reach /var/log/messages. Takes
+            # effect from the next boot. Side effect (stock): the app version shown gets "-trace" appended.
+            if [ -e "$m/wcp-debug" ] && [ "$(cat /storage/data/debug.flag 2>/dev/null)" != kmsg ]; then
+                echo kmsg > /storage/data/debug.flag; : > "$D/debug.flag.ours"; sync
+            elif [ -e "$m/wcp-debug-off" ] && [ -e "$D/debug.flag.ours" ]; then
+                rm -f /storage/data/debug.flag "$D/debug.flag.ours"; sync
+            fi
+            [ -d "$m/wcp-logs" ] || continue
+            # At once for a new card, then every 10 seconds while logs change, and at least every minute.
+            if [ ! -e "$m/wcp-logs/usb.txt" ] || { [ -n "$tick" ] && { [ -n "$changed" ] || [ $((n % 30)) -eq 0 ]; }; }; then
+                copy_logs_to "$m"
+            fi
+        done
+        if [ -e "$D/wcp-off" ]; then hotplug_rule_off "wcp-off"
+        elif [ -e "$D/hotplug-off" ]; then hotplug_rule_off "wcp-hotplug-off"; fi
+        [ -e "$D/ssh-off" ] && ssh_stop "wcp-ssh-off"
+        n=$((n + 1))
+        sleep 2
+    done
+}
+[ "$1" = cards ] && { watch_cards; exit 0; }
+
+exec >>"$D/wcp.log" 2>&1
+log() { read -r up _ < /proc/uptime; echo "[$up] [wcp-init] $*"; }
+step() { log "$*"; sync; } # milestones are forced to flash so a crash right after them keeps them
+fail() { log "stopping: $*"; sync; exit 1; }
+# "wcp-init ssh": start SSH alone (for example after wcp-ssh-on, without restarting the radio).
+[ "$1" = ssh ] && { ssh_start; exit 0; }
+
+# App-Connect shows the phone's name instead of "Realtek" and gets a Phones button (docs/how-it-works.md). The stock app's
+# bin folder is copied to RAM with a wrapper that starts it with libwcp-appconnect.so, and the copy is
+# bind-mounted over the folder. Nothing on /storage/app changes; the mount is gone at the next power-off.
+# Off by default (WCP_APPCONNECT=0); on with WCP_APPCONNECT=1 or a wcp-appconnect-on card. Only for the exact
+# SW0317 appconnect, only before it first starts, and the wrapper starts the plain copy on wcp-off,
+# appconnect-off, a missing library or three starts in a row whose UI never ran.
+#
+# The wrapper starts the program through the stock folder ($APPC_BIN/appconnect.stock, the RAM copy seen
+# through the mount), never through $R: Kanzi finds its scene through bin/vw_mp2017.kzb.cfg, which says
+# ../res/VW_MP2017.kzb relative to the program. Started from $R it found nothing and App-Connect aborted
+# ("Failed to open resource file", car and emulator, 24 November 2026).
+APPC_BIN=/storage/app/sv.g5.mib2.appconnect/bin
+APPC_MD5=6e2d0e161630f6f2427714123cebf545
+appconnect_mount() {
+    T=$R/appconnect-bin
+    [ "${WCP_APPCONNECT:-0}" = 1 ] || [ -e "$D/appconnect-on" ] || { log "appconnect: off (WCP_APPCONNECT=0)"; return; }
+    [ -e "$D/wcp-off" ] || [ -e "$D/appconnect-off" ] && { log "appconnect: switched off"; return; }
+    [ -f "$W/libwcp-appconnect.so" ] || { log "appconnect: library missing"; return; }
+    grep -q " $APPC_BIN " /proc/mounts && { log "appconnect: already in place"; return; }
+    pidof appconnect >/dev/null && { log "appconnect: already running; stock this time"; return; }
+    have=$(md5sum "$APPC_BIN/appconnect" 2>/dev/null | cut -d' ' -f1)
+    [ "$have" = "$APPC_MD5" ] || { log "appconnect: not the SW0317 app ($have); left alone"; return; }
+    rm -rf "$T" && mkdir -p "$T" && cp -p "$APPC_BIN"/* "$T"/ &&
+        mv "$T/appconnect" "$T/appconnect.stock" || { rm -rf "$T"; log "appconnect: copy failed"; return; }
+    cat > "$T/appconnect" <<X
+#!/bin/sh
+# Starts App-Connect with libwcp-appconnect.so (wcp-init appconnect_mount). Any doubt: the plain stock app.
+# Through the stock folder, so Kanzi finds ../res from the program as it always does.
+D=$D; W=$W; S=$APPC_BIN/appconnect.stock
+# appmgr's stop (svp_stop_app: kill -9 \$(pidof $APPC_BIN/appconnect)) cannot find the program under its
+# new name, so one left from an earlier start is ended here: one App-Connect at a time.
+for p in \$(pidof "\$S"); do kill -9 "\$p" 2>/dev/null; done
+stock() { exec "\$S" "\$@"; }
+[ -e "\$D/wcp-off" ] || [ -e "\$D/appconnect-off" ] || [ ! -e "\$W/libwcp-appconnect.so" ] && stock "\$@"
+f=\$(cat "\$D/appconnect-fails" 2>/dev/null); case "\$f" in ''|*[!0-9]*) f=0 ;; esac
+[ "\$f" -ge "${WCP_MAX_BOOT_FAILS:-3}" ] && stock "\$@"
+# Counted as a failure until the preload sees App-Connect's UI running; it then writes 0 here.
+echo \$((f + 1)) > "\$D/appconnect-fails" 2>/dev/null || stock "\$@"
+sync
+export WCP_DONGLE_NAMES="${WCP_DONGLE_NAMES:-Realtek}" WCP_UI_PHONES="${WCP_UI_PHONES:-Phones}" \\
+       WCP_UI_ADD_PHONE="${WCP_UI_ADD_PHONE:-+ Add phone}" WCP_UI_FORGET="${WCP_UI_FORGET:-Forget this phone?}" \\
+       WCP_UI_IDLE="${WCP_UI_IDLE:-CarPlay}" WCP_USB_IDS="${WCP_USB_IDS}"
+LD_PRELOAD="\$W/libwcp-appconnect.so\${LD_PRELOAD:+:\$LD_PRELOAD}" exec "\$S" "\$@"
+X
+    chmod 755 "$T/appconnect"
+    if mount --bind "$T" "$APPC_BIN"; then step "appconnect: started with the phone name and Phones button"
+    else rm -rf "$T"; log "appconnect: mount failed; stock"; fi
+}
+[ "$1" = appconnect ] && { appconnect_mount; exit 0; }
+
+# The radio shows UK station names and preset logos from radio/fm and radio/am on an SD card or USB stick
+# (docs/radio-stations.md), with libwcp-radio.so. On by default (WCP_RADIO=1); a wcp-radio-off card or wcp-off turns it off,
+# wcp-radio-on back on, each from the next radio start. Only for the exact SW0317 radio app.
+#
+# No wrapper and no LD_PRELOAD (App-Connect's way, docs/how-it-works.md): appmgr stops an app with
+# kill -9 $(pidof /storage/app/<package>/bin/<program>), and the radio's BusyBox 1.22 pidof matches a full path only
+# against /proc/PID/exe, so a program started under another name is never stopped (the App-Connect hang notes). The
+# radio program's bin folder is copied to RAM instead, the copy's first needed library (libGeneralCtrls-kanzi.so) is
+# renamed to /svp/wcp/libwcp-radio.so (the same 24 bytes, at 0x5571 in this build; that library needs
+# libGeneralCtrls-kanzi.so in turn), the result is checked against its known MD5, and the copy is bind-mounted over
+# the stock folder. The program keeps its stock path, so appmgr's stop works and Kanzi finds ../res as always.
+# Nothing on /storage/app changes; the mount is gone at the next power-off. Off switches and a crash counter of
+# three are checked here at start-up and again by the library at every radio start (it then passes everything
+# through to the stock code).
+RADIO_BIN=/storage/app/sv.g5.mib2.radio/bin
+RADIO_MD5=15665501b78578a0569665935d24edbe
+RADIO_PATCHED_MD5=85e04894c8eb1cfeb2676c91061a70a7
+RADIO_NEEDED_AT=21873
+radio_mount() {
+    T=$R/radio-bin
+    [ "${WCP_RADIO:-1}" = 1 ] || [ -e "$D/radio-on" ] || { log "radio: off (WCP_RADIO=0)"; return; }
+    [ -e "$D/wcp-off" ] || [ -e "$D/radio-off" ] && { log "radio: switched off"; return; }
+    f=$(cat "$D/radio-fails" 2>/dev/null); case "$f" in ''|*[!0-9]*) f=0 ;; esac
+    [ "$f" -ge "${WCP_MAX_BOOT_FAILS:-3}" ] && { log "radio: $f starts whose UI never ran; stock until wcp-radio-on"; return; }
+    [ -f "$W/libwcp-radio.so" ] || { log "radio: library missing"; return; }
+    grep -q " $RADIO_BIN " /proc/mounts && { log "radio: already in place"; return; }
+    have=$(md5sum "$RADIO_BIN/radio" 2>/dev/null | cut -d' ' -f1)
+    [ "$have" = "$RADIO_MD5" ] || { log "radio: not the SW0317 app ($have); left alone"; return; }
+    rm -rf "$T" && mkdir -p "$T" && cp -p "$RADIO_BIN"/* "$T"/ &&
+        printf '/svp/wcp/libwcp-radio.so' | dd of="$T/radio" bs=1 seek="$RADIO_NEEDED_AT" conv=notrunc 2>/dev/null ||
+        { rm -rf "$T"; log "radio: copy failed"; return; }
+    have=$(md5sum "$T/radio" | cut -d' ' -f1)
+    [ "$have" = "$RADIO_PATCHED_MD5" ] || { rm -rf "$T"; log "radio: patched copy is $have, not $RADIO_PATCHED_MD5; stock"; return; }
+    # Already running (started before us): it carries on as stock; the change applies from its next start.
+    pidof "$RADIO_BIN/radio" >/dev/null && log "radio: already running; names and logos from its next start"
+    if mount --bind "$T" "$RADIO_BIN"; then step "radio: started with station names and logos"
+    else rm -rf "$T"; log "radio: mount failed; stock"; fi
+}
+[ "$1" = radio ] && { radio_mount; exit 0; }
+
+# Settings > System information gets a row "Wireless CarPlay: 330 Air <version>" (docs/how-it-works.md), from
+# libwcp-info.so, loaded as the radio app loads libwcp-radio.so: the Settings program's bin folder is copied to RAM, its
+# first needed library (libGeneralCtrls-kanzi.so, at 34839 in this build) renamed to /svp/wcp/libwcp-info.so, the copy
+# checked against its known MD5 and bind-mounted over the stock folder. On by default (WCP_INFO=1); wcp-off, a
+# wcp-info-off card or three System information screens that never finished drawing (info-fails) leave it stock. The
+# "Update software" button is on that screen, so the library checks all of this again, and SW0317's code, at every
+# start of Settings, and changes nothing on any doubt.
+INFO_BIN=/storage/app/sv.g5.mib2.setting/bin
+INFO_MD5=ef39e20f6e43133fbbd3a2f04044be4b
+INFO_PATCHED_MD5=1a6082b8934c26af2bf35bc93264ff09
+INFO_NEEDED_AT=34839
+info_mount() {
+    T=$R/setting-bin
+    [ "${WCP_INFO:-1}" = 1 ] || [ -e "$D/info-on" ] || { log "info: off (WCP_INFO=0)"; return; }
+    [ -e "$D/wcp-off" ] || [ -e "$D/info-off" ] && { log "info: switched off"; return; }
+    f=$(cat "$D/info-fails" 2>/dev/null); case "$f" in ''|*[!0-9]*) f=0 ;; esac
+    [ "$f" -ge "${WCP_MAX_BOOT_FAILS:-3}" ] && { log "info: System information failed $f times; stock until wcp-info-on"; return; }
+    [ -f "$W/libwcp-info.so" ] || { log "info: library missing"; return; }
+    grep -q " $INFO_BIN " /proc/mounts && { log "info: already in place"; return; }
+    have=$(md5sum "$INFO_BIN/setting" 2>/dev/null | cut -d' ' -f1)
+    [ "$have" = "$INFO_MD5" ] || { log "info: not the SW0317 Settings app ($have); left alone"; return; }
+    rm -rf "$T" && mkdir -p "$T" && cp -p "$INFO_BIN"/* "$T"/ &&
+        printf '/svp/wcp/libwcp-info.so\000' | dd of="$T/setting" bs=1 seek="$INFO_NEEDED_AT" conv=notrunc 2>/dev/null ||
+        { rm -rf "$T"; log "info: copy failed"; return; }
+    have=$(md5sum "$T/setting" | cut -d' ' -f1)
+    [ "$have" = "$INFO_PATCHED_MD5" ] || { rm -rf "$T"; log "info: patched copy is $have, not $INFO_PATCHED_MD5; stock"; return; }
+    pidof "$INFO_BIN/setting" >/dev/null && log "info: Settings already running; the row from its next start"
+    if mount --bind "$T" "$INFO_BIN"; then step "info: System information gets the 330 Air row"
+    else rm -rf "$T"; log "info: mount failed; stock"; fi
+}
+[ "$1" = info ] && { info_mount; exit 0; }
+
+# A service that survives 90 seconds clears the crash counter, with or without a dongle.
+(
+    sleep 90
+    pidof carplayservice >/dev/null && echo 0 > "$D/failcount"
+) &
+
+secret() {
+    [ -s "$D/ap.secret" ] && . "$D/ap.secret"
+    # A WPA2 passphrase must be 8 to 63 characters; anything else (such as an empty one written by the
+    # old od-based version, which the radio's busybox 1.22 cannot run) is replaced.
+    if [ ${#WCP_PSK} -lt 8 ] || [ ${#WCP_PSK} -gt 63 ] || [ ${#WCP_SSID} -le 7 ]; then
+        umask 077
+        # Only head -c, md5sum and cut: the radio's busybox has no od -A (checked on its own binary).
+        s=$(head -c 16 /dev/urandom | md5sum | cut -c1-8)
+        p=$(head -c 16 /dev/urandom | md5sum | cut -c1-32)
+        [ ${#s} -eq 8 ] && [ ${#p} -eq 32 ] || fail "could not generate the access point secret"
+        printf 'WCP_SSID=RCD330-%s\nWCP_PSK=%s\n' "$s" "$p" > "$D/ap.secret"
+        . "$D/ap.secret"
+        log "new access point name $WCP_SSID"
+    fi
+}
+
+write_env() {
+    umask 077
+    cat > "$R/ap.env" <<X
+WCP_SSID=$WCP_SSID
+WCP_PSK=$WCP_PSK
+WCP_CHANNEL=$WCP_CHANNEL
+WCP_IP=$WCP_IP
+WCP_IFACE=$WCP_IFACE
+WCP_HCI=$WCP_HCI
+WCP_NAME=$WCP_NAME
+WCP_DISCOVERABLE_SECS=$WCP_DISCOVERABLE_SECS
+$1
+X
+}
+
+run_wcpd() {
+    n=0
+    while [ "$n" -lt "$WCP_MAX_DAEMON_RESTARTS" ]; do
+        "$W/bin/wcpd" "$R/ap.env"
+        n=$((n + 1))
+        step "wcpd exited ($n)"
+        sleep 5
+    done
+    fail "wcpd restart limit reached"
+}
+
+secret
+
+# Emulator only: /storage/data/wcp/test-mode replaces all radio hardware with a local socket.
+if [ -e "$D/test-mode" ]; then
+    log "test mode"
+    write_env "WCP_TEST_SOCKET=$R/fake-rfcomm.sock"
+    run_wcpd
+    exit 0
+fi
+
+USB_SYSFS=${WCP_USB_SYSFS:-/sys/bus/usb/devices}
+SYS_CLASS=${WCP_SYS_CLASS:-/sys/class}  # tests only
+EJECT=${WCP_EJECT:-$W/bin/wcp-eject}
+
+if hotplug_wanted; then
+    if hotplug_rule_on; then step "driver-disk rule on: $RULE"
+    else log "driver-disk rule could not be written; a dongle plugged in later will be mounted as before"; fi
+else
+    hotplug_rule_off "turned off"
+fi
+
+dongle_present() {
+    for d in "$USB_SYSFS"/*; do
+        [ -r "$d/idVendor" ] || continue
+        id="$(cat "$d/idVendor"):$(cat "$d/idProduct")"
+        case " $WCP_USB_IDS " in *" $id "*) step "dongle $id at ${d##*/}"; return 0 ;; esac
+    done
+    return 1
+}
+
+# Driver-free dongles first appear as a virtual CD (WCP_USB_CDROM_IDS). Eject each such device once per
+# plug-in (wcp-hotplug uses the same lock); it then reconnects with its Wi-Fi ID. Nothing else on USB is
+# touched.
+eject_virtual_cds() {
+    for d in "$USB_SYSFS"/*; do
+        [ -r "$d/idVendor" ] || continue
+        id="$(cat "$d/idVendor"):$(cat "$d/idProduct")"
+        case " $WCP_USB_CDROM_IDS " in *" $id "*) ;; *) continue ;; esac
+        k="$R/eject-${d##*/}-$(cat "$d/devnum" 2>/dev/null)"
+        [ "$(cat "$k.tries" 2>/dev/null || echo 0)" -lt 3 ] || continue
+        mkdir "$k" 2>/dev/null || continue
+        if "$EJECT" "$d"; then log "virtual CD $id at ${d##*/} ejected"
+        else
+            # Seen in the emulator right after plug-in, while usb-storage was still setting the disk up: the
+            # eject timed out. Release the lock so this loop or wcp-hotplug tries again (3 tries in all).
+            echo $(( $(cat "$k.tries" 2>/dev/null || echo 0) + 1 )) > "$k.tries"; rmdir "$k"
+            log "virtual CD $id at ${d##*/} did not eject (try $(cat "$k.tries") of 3)"
+        fi
+    done
+}
+
+# The dongle's USB ID if it is plugged in (Wi-Fi mode), without logging; empty otherwise.
+dongle_id() {
+    for d in "$USB_SYSFS"/*; do
+        [ -r "$d/idVendor" ] || continue
+        id="$(cat "$d/idVendor"):$(cat "$d/idProduct")"
+        case " $WCP_USB_IDS " in *" $id "*) echo "$id"; return 0 ;; esac
+    done
+    return 1
+}
+
+# At start-up, every second for WCP_USB_WAIT seconds. After that, while plug-in is on, every 3 seconds
+# for as long as the radio runs, so a dongle plugged in later is brought up too. This only reads sysfs.
+wait_for_dongle() {
+    n=0
+    until dongle_present; do
+        [ -n "$WCP_USB_CDROM_IDS" ] && eject_virtual_cds
+        n=$((n + 1))
+        if [ "$n" -eq "$WCP_USB_WAIT" ]; then
+            hotplug_wanted || { log "no supported dongle; staying on stock behaviour"; exit 0; }
+            log "no supported dongle yet; watching for one to be plugged in"
+        fi
+        if [ "$n" -gt "$WCP_USB_WAIT" ]; then
+            hotplug_wanted || { log "plug-in turned off; no longer watching for a dongle"; exit 0; }
+            sleep 3
+        else
+            sleep 1
+        fi
+    done
+}
+
+load_modules() {
+    [ -x "$D/usb-setup.sh" ] && { log "running usb-setup.sh"; "$D/usb-setup.sh"; }
+    modprobe bluetooth || fail "stock bluetooth module did not load"
+    modprobe ipv6 2>/dev/null
+    for m in cfg80211 btusb rfcomm; do
+        step "loading $m"
+        insmod "$W/modules/$m.ko" || fail "insmod $m"
+    done
+    step "loading 8821cu"
+    insmod "$W/modules/8821cu.ko" ifname="$WCP_IFACE" || fail "insmod 8821cu"
+    step "modules loaded"
+}
+
+ap_conf() { # mode channel
+    # Apple vendor element: flags 0x20 plus the band (0x01 for 5 GHz, 0x02 for 2.4 GHz).
+    if [ "$2" -ge 36 ]; then hw=a; ie=dd0800a0400000020021; else hw=g; ie=dd0800a0400000020022; fi
+    cat <<X
+interface=$WCP_IFACE
+driver=nl80211
+ctrl_interface=$R/hostapd
+ssid=$WCP_SSID
+country_code=$WCP_COUNTRY
+ieee80211d=1
+hw_mode=$hw
+channel=$2
+wmm_enabled=1
+ieee80211n=1
+auth_algs=1
+wpa=2
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+wpa_passphrase=$WCP_PSK
+vendor_elements=$ie
+assocresp_elements=$ie
+X
+    case "$1" in
+    vht) printf 'ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]\nieee80211ac=1\nvht_oper_chwidth=1\nvht_oper_centr_freq_seg0_idx=%s\n' "$WCP_CENTER_CHANNEL" ;;
+    ht40) printf 'ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]\n' ;;
+    esac
+}
+
+ap_enabled_count() { n=$(grep -c "AP-ENABLED" "$D/hostapd.log" 2>/dev/null); echo "${n:-0}"; }
+# Wait up to 3 s for hostapd to log AP-ENABLED (about 0.8 s in the car), instead of always 3 s.
+ap_wait() { # count-before
+    for i in 1 2 3; do
+        sleep 1
+        [ "$(ap_enabled_count)" -gt "$1" ] && return 0
+    done
+    return 0
+}
+
+kill_pidfile() { [ -f "$1" ] && kill "$(cat "$1")" 2>/dev/null; rm -f "$1"; }
+# The radio in standby (car off): libwcp-carplay writes "off" here on PS_USER_OFF and "on" on PS_USER_ON.
+standby() { [ "$(cat "$R/power" 2>/dev/null)" = off ]; }
+
+# Stop what belongs to one plug-in of the dongle: wcpd (and its restart loop), the access point and DHCP.
+# The modules, SSH and the card watcher stay. Safe to call when nothing is running.
+teardown() {
+    kill_pidfile "$R/wcpd-loop.pid"
+    for p in $(pidof wcpd); do kill "$p" 2>/dev/null; done
+    kill_pidfile "$R/hostapd.pid"
+    kill_pidfile "$R/udhcpd.pid"
+    rm -f "$R/ui-state" # App-Connect falls back to the dongle's own name until wcpd is back
+    sleep 1
+    for p in $(pidof wcpd); do kill -9 "$p" 2>/dev/null; done
+}
+
+# Bluetooth firmware, access point and DHCP for the dongle now plugged in. Returns 1 on failure (logged)
+# instead of exiting, so a later plug-in can try again.
+bring_up() {
+    n=0
+    until [ -e "$SYS_CLASS/net/$WCP_IFACE" ] && [ -e "$SYS_CLASS/bluetooth/$WCP_HCI" ]; do
+        n=$((n + 1))
+        [ "$n" -ge 20 ] && { log "$WCP_IFACE or $WCP_HCI did not appear"; return 1; }
+        sleep 1
+    done
+
+    step "sending Bluetooth firmware"
+    rtk-btfw "$WCP_HCI" "$W/firmware/rtl8821c_fw.bin" "$W/firmware/rtl8821c_config.bin" ||
+        { log "Bluetooth firmware failed"; return 1; }
+    # rtk-btfw powers the adapter up first, so the kernel configured it on the ROM firmware (ACL MTU 820) and
+    # the patch then left that configuration stale: iPhones read the service records and never paired. Down
+    # and up makes the kernel reset and configure it again on the patched firmware (ACL MTU 1021), as Linux's
+    # own btrtl does by loading the patch before setup. The patch stays in the chip until it loses power.
+    hciconfig "$WCP_HCI" down
+    hciconfig "$WCP_HCI" up || { log "hciconfig up failed"; return 1; }
+    step "Bluetooth configured: $(hciconfig "$WCP_HCI" | sed -n 's/.*\(ACL MTU: [0-9:]*\).*/\1/p')"
+    step "Bluetooth up"
+
+    iw reg set "$WCP_COUNTRY"
+    COUNTRY=$WCP_COUNTRY crda 2>/dev/null
+    ip link set "$WCP_IFACE" up || { log "interface up failed"; return 1; }
+    ip addr flush dev "$WCP_IFACE"
+    ip addr add "$WCP_IP/24" dev "$WCP_IFACE" || { log "interface address failed"; return 1; }
+
+    # Each plug-in starts again from the configured channel.
+    started=
+    for try in "vht $CONF_CHANNEL" "ht40 $CONF_CHANNEL" "ht20 $CONF_CHANNEL" "ht20 $WCP_FALLBACK_CHANNEL"; do
+        set -- $try
+        umask 077
+        ap_conf "$1" "$2" > "$R/hostapd.conf"
+        log "starting hostapd: $1 on channel $2"
+        before=$(ap_enabled_count)
+        hostapd -B -t -f "$D/hostapd.log" -P "$R/hostapd.pid" "$R/hostapd.conf" && ap_wait "$before" &&
+            kill -0 "$(cat "$R/hostapd.pid")" 2>/dev/null && { started=$1; WCP_CHANNEL=$2; break; }
+        log "hostapd failed: $1 on channel $2"
+        kill_pidfile "$R/hostapd.pid"
+        sleep 1
+    done
+    [ -n "$started" ] || { log "access point did not start"; return 1; }
+    step "access point up ($started) on channel $WCP_CHANNEL"
+
+    P=${WCP_IP%.*}
+    cat > "$R/udhcpd.conf" <<X
+start $P.10
+end $P.20
+max_leases 5
+interface $WCP_IFACE
+lease_file $R/udhcpd.leases
+auto_time 10
+pidfile $R/udhcpd.pid
+opt subnet 255.255.255.0
+opt router $WCP_IP
+X
+    : > "$R/udhcpd.leases"
+    udhcpd "$R/udhcpd.conf" || { log "udhcpd failed"; return 1; }
+}
+
+# Plug-in, bring-up, unplug, for as long as the radio runs. Three failed bring-ups in a row with the dongle
+# still plugged in stop here, as one failure did before (stock CarPlay keeps working either way).
+CONF_CHANNEL=$WCP_CHANNEL
+wait_for_dongle
+load_modules
+ssh_wanted=1; failures=0
+while :; do
+    if bring_up; then
+        failures=0
+        # Before wcpd, so SSH stays up whatever happens to the CarPlay side. Once per start: it keeps
+        # listening on the access point's address across plug-ins.
+        [ -n "$ssh_wanted" ] && { ssh_start; ssh_wanted=; }
+        write_env ""
+        ( run_wcpd ) </dev/null &
+        echo $! > "$R/wcpd-loop.pid"
+        while :; do
+            while dongle_id >/dev/null && ! standby; do sleep 2; done
+            # A short stop (fuel, a shop) keeps everything up: only a standby longer than WCP_STANDBY_GRACE
+            # seconds turns the access point and Bluetooth off, so a quick restart needs no Wi-Fi rejoin.
+            g=0
+            while dongle_id >/dev/null && standby && [ "$g" -lt "${WCP_STANDBY_GRACE:-120}" ]; do sleep 2; g=$((g + 2)); done
+            dongle_id >/dev/null && standby && break
+            dongle_id >/dev/null || break
+            [ "$g" -gt 0 ] && log "radio on again after ${g} s; access point and Bluetooth kept up"
+        done
+        if dongle_id >/dev/null && standby; then
+            # Car off: the radio stays powered in standby, and so did the dongle's access point and Bluetooth (the
+            # phone stayed attached, the battery paid for it). Both off until the radio is on again; the dongle stays
+            # on the port so its interfaces are not remade (that broke the stock mDNSResponder, docs/how-it-works.md).
+            step "radio standby for ${WCP_STANDBY_GRACE:-120} s; access point and Bluetooth off"
+            teardown
+            hciconfig "$WCP_HCI" down 2>/dev/null
+            ip link set "$WCP_IFACE" down 2>/dev/null
+            while dongle_id >/dev/null && standby; do sleep 2; done
+            if dongle_id >/dev/null; then step "radio on again; bringing the access point and Bluetooth back"; continue; fi
+        fi
+        step "dongle removed; stopping wcpd and the access point"
+        teardown
+    else
+        failures=$((failures + 1))
+        teardown
+        [ "$failures" -ge 3 ] && fail "bring-up failed 3 times in a row"
+        if dongle_id >/dev/null; then
+            log "bring-up failed ($failures of 3); retrying in 5 s"
+            sleep 5
+            continue
+        fi
+    fi
+    hotplug_wanted || { log "plug-in turned off; not waiting for the dongle to come back"; exit 0; }
+    log "waiting for the dongle to be plugged in again"
+    until dongle_id >/dev/null; do
+        [ -n "$WCP_USB_CDROM_IDS" ] && eject_virtual_cds
+        hotplug_wanted || { log "plug-in turned off; no longer watching for a dongle"; exit 0; }
+        sleep 2
+    done
+    dongle_present # logs which one
+done

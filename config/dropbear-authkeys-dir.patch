@@ -1,0 +1,43 @@
+--- a/src/svr-authpubkey.c
++++ b/src/svr-authpubkey.c
+@@ -464,12 +464,19 @@
+ 	} else {
+ 		/* we don't need to check pw and pw_dir for validity, since
+ 		 * its been done in checkpubkeyperms. */
++#ifdef WCP_AUTHKEYS_DIR
++		/* rcd330-wireless-carplay: keys live in a fixed folder on /storage, as the
++		 * radio's root home directory is on its read-only system partition */
++		(void)len;
++		filename = m_strdup(WCP_AUTHKEYS_DIR "/authorized_keys");
++#else
+ 		len = strlen(ses.authstate.pw_dir);
+ 		/* allocate max required pathname storage,
+ 		 * = path + "/.ssh/authorized_keys" + '\0' = pathlen + 22 */
+ 		filename = m_malloc(len + 22);
+ 		snprintf(filename, len + 22, "%s/.ssh/authorized_keys",
+ 					ses.authstate.pw_dir);
++#endif
+ 
+ 		authfile = fopen(filename, "r");
+ 		if (!authfile) {
+@@ -535,6 +542,20 @@
+ 
+ 	TRACE(("enter checkpubkeyperms"))
+ 
++#ifdef WCP_AUTHKEYS_DIR
++	/* rcd330-wireless-carplay: the same checks on the fixed folder and its file */
++	(void)len;
++	filename = m_strdup(WCP_AUTHKEYS_DIR);
++	if (checkfileperm(filename) != DROPBEAR_SUCCESS) {
++		goto out;
++	}
++	m_free(filename);
++	filename = m_strdup(WCP_AUTHKEYS_DIR "/authorized_keys");
++	if (checkfileperm(filename) == DROPBEAR_SUCCESS) {
++		ret = DROPBEAR_SUCCESS;
++	}
++	goto out;
++#endif
+ 	if (ses.authstate.pw_dir == NULL) {
+ 		goto out;
+ 	}

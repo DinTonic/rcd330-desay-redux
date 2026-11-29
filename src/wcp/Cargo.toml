@@ -1,0 +1,18 @@
+[package]
+name = "wcpd"
+version = "0.1.0"
+edition = "2021"
+description = "Wireless CarPlay accessory daemon for the RCD 330 SW0318 candidate"
+
+[dependencies]
+libc = "0.2"
+# Fetched at the commit pinned in config/pins.env; scripts/build_userspace.sh lays out ../carplayd.
+carplay-iap2-core = { path = "../carplayd/rust/carplayd/crates/iap2-core" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true
+
+[workspace]

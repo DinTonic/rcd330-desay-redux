@@ -1,0 +1,44 @@
+# Building
+
+## Requirements
+
+- Docker with `linux/amd64` and `linux/arm/v7` emulation (Docker Desktop on a Mac works)
+- About 15 GB of free space, and a network connection for the pinned downloads
+- Your SW0317 firmware, `6RD_035_187B_TR7247_SW0317_20200303.bin` and its `.bin.md5`, in `firmware/`
+
+## Build
+
+```bash
+./build.sh                                  # full build, from firmware/
+FIRMWARE=/path/to/file.bin ./build.sh       # or with the firmware elsewhere
+scripts/quick-build.sh                      # after a full build: only src/ rebuilt, a few minutes
+```
+
+Use `./build.sh` after changing `kernel/`, `config/` or the firmware; `quick-build.sh` for changes in `src/`. Both
+reuse what earlier builds left in the Docker volume `rcd330-wcp-work`, so the kernel is not rebuilt each time.
+
+| Output | Contents |
+|---|---|
+| `out/6RD_035_187B_TR7247_SW0317_20200303.bin` and `.md5` | The update image |
+| `out/MANIFEST.md` | Every changed file and its hash |
+| `out/payload/` | The files added to `/svp` |
+
+`out/` contains your firmware: never publish it. The build never touches a radio or a card.
+
+## What the build does
+
+1. Downloads the pinned sources and checks their hashes (`config/pins.env`, `config/hashes.env`), and refuses
+   any firmware whose SHA-256 differs.
+2. Extracts the kernel and modules from your firmware and recovers the radio's symbol CRCs (`tools/recover_symvers.py`).
+3. Builds the TI 3.14.57 kernel tree with the Linaro GCC 4.7 the radio was built with
+   (`kernel/patches`, `kernel/configs`), then `cfg80211`, `btusb`, `rfcomm` and the RTL8821CU driver.
+4. Fails unless every module import matches the radio's CRCs and version string (`tools/check-imports.py`).
+5. Builds `wcpd`, `hostapd`, `dropbear`, `rtk-btfw`, `wcp-eject` and the three preload libraries, and runs the
+   `wcpd` unit tests on ARM.
+6. Adds the payload to `svp.bin`, rebuilds the update image (`tools/desay_repack.py`) and checks that nothing else
+   changed (`tests/test_package.py`).
+
+## Tests
+
+`tests/` runs without a radio: the image checks, the station-list parser (`test_stations.c`), and shell tests of
+`wcp-init` (re-plug, radio and App-Connect mounts). The emulator tests are in [testing.md](testing.md).

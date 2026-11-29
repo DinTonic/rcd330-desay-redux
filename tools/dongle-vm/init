@@ -1,0 +1,66 @@
+#!/bin/sh
+# First process of the dongle VM.
+export PATH=/opt/wcp/bin:/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mkdir -p /dev/pts /tmp /run
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmp /tmp
+mount -t tmpfs run /run
+hostname -F /etc/hostname
+mods="xhci_pci ehci_pci usb_storage sd_mod btusb"
+# run.sh --regs/--regtest: no Bluetooth driver, so no firmware load changes the chip's registers.
+grep -qE ' wcpvm=(regs|regtest)( |$)' /proc/cmdline && mods="xhci_pci ehci_pci usb_storage sd_mod"
+for m in $mods; do modprobe "$m" 2>/dev/null; done
+# run.sh --vnc adds a virtual screen and keyboard; a second shell runs there.
+if grep -q ' wcpvm_vnc' /proc/cmdline; then
+    for m in virtio_pci virtio_gpu virtio_input evdev; do modprobe "$m" 2>/dev/null; done
+fi
+sleep 3
+if [ -e /dev/fb0 ]; then
+    # The screen shows the USB report, then a shell. Typing 'selftest' repeats the report.
+    ln -sf /opt/wcp/selftest.sh /usr/bin/selftest
+    setsid sh -c 'exec </dev/tty1 >/dev/tty1 2>&1; clear; selftest; while :; do sh -l; done' &
+fi
+
+echo
+echo "== dongle-vm: kernel $(uname -r)"
+lsusb
+
+case " $(cat /proc/cmdline) " in
+*" wcpvm=auto "*)
+    /opt/wcp/selftest.sh
+    sync
+    poweroff -f
+    ;;
+*" wcpvm=efuse "*)
+    /opt/wcp/efusedump.sh
+    sync
+    poweroff -f
+    ;;
+*" wcpvm=regs "*)
+    /opt/wcp/regdump.sh
+    sync
+    poweroff -f
+    ;;
+*" wcpvm=efuseburn "*)
+    /opt/wcp/efuseburn.sh
+    sync
+    poweroff -f
+    ;;
+*" wcpvm=regtest "*)
+    /opt/wcp/regtest.sh
+    sync
+    poweroff -f
+    ;;
+*" wcpvm=pair "*)
+    /opt/wcp/selftest.sh
+    /opt/wcp/pairtest.sh
+    sync
+    poweroff -f
+    ;;
+esac
+
+echo "== shell. Our tools are in /opt/wcp. Type 'poweroff -f' to quit."
+exec setsid sh -c 'exec sh -l </dev/ttyAMA0 >/dev/ttyAMA0 2>&1'

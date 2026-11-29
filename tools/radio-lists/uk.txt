@@ -1,0 +1,22 @@
+# FM stations for the radio's names and preset logos (docs/radio-stations.md). Copy to the card as radio/fm/stations.txt with
+#   tools/radio_stations.py build ../uk-station-logos tools/radio-lists/uk-fm.txt \
+#       tools/radio-lists/uk-am.txt /Volumes/CARD
+#
+# freq | RDS name (optional) | name | tile name (optional) | logo file (optional)
+# freq "*": any frequency, matched by the RDS name the station sends. RDS names are best guesses except BBC R1 and
+# BBC R2; the radio's log (wcp-logs/radio.log) lists every RDS name it hears ("RDS on 97.4: ..."), to correct them.
+# A line found first wins, so the Northern Ireland frequencies come before the "*" lines.
+#
+# UK, by frequency (radiomap.eu UK list, 25 November 2026)
+99.7  | BBC R1   | BBC Radio 1        | BBC R1    | BBC-Radio-1.png
+98.4  | BBC R1   | BBC Radio 1        | BBC R1    | BBC-Radio-1.png
+98.3  | BBC R1   | BBC Radio 1        | BBC R1    | BBC-Radio-1.png
+90.1  | BBC R2   | BBC Radio 2        | BBC R2    | BBC-Radio-2.png
+88.8  | BBC R2   | BBC Radio 2        | BBC R2    | BBC-Radio-2.png
+88.7  | BBC R2   | BBC Radio 2        | BBC R2    | BBC-Radio-2.png
+92.3  | BBC R3   | BBC Radio 3        | BBC R3    | BBC-Radio-3.png
+91.0  | BBC R3   | BBC Radio 3        | BBC R3    | BBC-Radio-3.png
+90.9  | BBC R3   | BBC Radio 3        | BBC R3    | BBC-Radio-3.png
+96.0  | BBC R4   | BBC Radio 4        | BBC R4    | BBC-Radio-4.png
+93.2  | BBC R4   | BBC Radio 4        | BBC R4    | BBC-Radio-4.png
+104.6 | BBC R4   | BBC Radio 4        | BBC R4    | BBC-Radio-4.png

@@ -1,0 +1,104 @@
+diff --git a/drivers/bluetooth/btusb.c b/drivers/bluetooth/btusb.c
+index c23658e42fc3..611a7dae6227 100644
+--- a/drivers/bluetooth/btusb.c
++++ b/drivers/bluetooth/btusb.c
+@@ -123,6 +123,9 @@ static const struct usb_device_id btusb_table[] = {
+ 	/* IMC Networks - Broadcom based */
+ 	{ USB_VENDOR_AND_INTERFACE_INFO(0x13d3, 0xff, 0x01, 0x01) },
+ 
++	/* Realtek Bluetooth devices, including RTL8821CU combo dongles */
++	{ USB_VENDOR_AND_INTERFACE_INFO(0x0bda, 0xe0, 0x01, 0x01) },
++
+ 	/* Intel Bluetooth USB Bootloader (RAM module) */
+ 	{ USB_DEVICE(0x8087, 0x0a5a),
+ 	  .driver_info = BTUSB_INTEL_BOOT | BTUSB_BROKEN_ISOC },
+diff --git a/drivers/leds/Makefile b/drivers/leds/Makefile
+index 3cd76dbd9be2..fbd776d12426 100644
+--- a/drivers/leds/Makefile
++++ b/drivers/leds/Makefile
+@@ -1,8 +1,10 @@
+ 
+ # LED Core
+-obj-$(CONFIG_NEW_LEDS)			+= led-core.o
+-obj-$(CONFIG_LEDS_CLASS)		+= led-class.o
+-obj-$(CONFIG_LEDS_TRIGGERS)		+= led-triggers.o
++# Desay: the radio kernel has no LED core, so provide it as one module.
++leds-compat-y				:= led-core.o led-class.o led-triggers.o
++ifeq ($(CONFIG_NEW_LEDS),y)
++obj-m					+= leds-compat.o
++endif
+ 
+ # LED Platform Drivers
+ obj-$(CONFIG_LEDS_88PM860X)		+= leds-88pm860x.o
+diff --git a/include/linux/device.h b/include/linux/device.h
+index 952b01033c32..8a657e1f2669 100644
+--- a/include/linux/device.h
++++ b/include/linux/device.h
+@@ -38,6 +38,7 @@ struct class;
+ struct subsys_private;
+ struct bus_type;
+ struct device_node;
++struct fwnode_handle;
+ struct iommu_ops;
+ struct iommu_group;
+ 
+@@ -768,6 +769,7 @@ struct device {
+ 	struct dev_archdata	archdata;
+ 
+ 	struct device_node	*of_node; /* associated device tree node */
++	struct fwnode_handle	*fwnode; /* recovered from Desay CRCs */
+ 	struct acpi_dev_node	acpi_node; /* associated ACPI device node */
+ 
+ 	dev_t			devt;	/* dev_t, creates the sysfs "dev" */
+diff --git a/include/linux/fwnode.h b/include/linux/fwnode.h
+new file mode 100644
+index 000000000000..69bb93f2a6a9
+--- /dev/null
++++ b/include/linux/fwnode.h
+@@ -0,0 +1,17 @@
++#ifndef _LINUX_FWNODE_H_
++#define _LINUX_FWNODE_H_
++
++/* Layout recovered from the Desay 0318 kernel's symbol CRCs (the same in 0317). */
++enum fwnode_type {
++	FWNODE_INVALID = 0,
++	FWNODE_OF,
++	FWNODE_ACPI,
++	FWNODE_PDATA,
++};
++
++struct fwnode_handle {
++	enum fwnode_type type;
++	struct fwnode_handle *secondary;
++};
++
++#endif
+diff --git a/include/linux/of.h b/include/linux/of.h
+index 9f2698de732b..5ad3670aae4b 100644
+--- a/include/linux/of.h
++++ b/include/linux/of.h
+@@ -16,6 +16,7 @@
+  * 2 of the License, or (at your option) any later version.
+  */
+ #include <linux/types.h>
++#include <linux/fwnode.h>
+ #include <linux/bitops.h>
+ #include <linux/errno.h>
+ #include <linux/kref.h>
+@@ -48,6 +49,7 @@ struct device_node {
+ 	const char *type;
+ 	phandle phandle;
+ 	const char *full_name;
++	struct fwnode_handle fwnode;
+ 
+ 	struct	property *properties;
+ 	struct	property *deadprops;	/* removed properties */
+@@ -67,7 +69,7 @@ struct device_node {
+ #endif
+ };
+ 
+-#define MAX_PHANDLE_ARGS 8
++#define MAX_PHANDLE_ARGS 16
+ struct of_phandle_args {
+ 	struct device_node *np;
+ 	int args_count;
