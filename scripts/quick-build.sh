@@ -19,6 +19,8 @@ for l in carplay appconnect; do
 done
 bash /p/scripts/build_radio_libs.sh "$T" /w/stage
 echo "libraries rebuilt"'
+in_tools bash /p/scripts/fetch_sources.sh   # only what is missing (mbedTLS, after an older full build)
+in_kernel bash /p/scripts/build_vp_player.sh /w/kernel/toolchain/bin/arm-linux-gnueabihf- /w/dl/mbedtls.tar.bz2 /w/mbedtls /w/stage/bin/vp-player
 in_kernel bash /p/scripts/build_test_helpers.sh
 in_tools bash /p/scripts/build_userspace.sh
 in_tools python3 -I /p/scripts/package.py "$FW" /w/fw/svp.bin /w/stage /out

@@ -9,8 +9,8 @@ export PATH=$W/bin:/sbin:/usr/sbin:/bin:/usr/bin:/svp/bin
 mkdir -p "$D" "$R"
 
 # Empty files at the root of an SD card or USB stick. Only these names are looked at, plus
-# wcp-ssh-key.pub (public keys for SSH, checked line by line) and wcp-theme (one colour, first line only); nothing on
-# the card is run.
+# wcp-ssh-key.pub (public keys for SSH, checked line by line) and wcp-theme (one colour, first line only), plus
+# whatever an optional $W/hooks/card reads; nothing on the card is run.
 # wcp-off wins over wcp-on and takes effect at the next start.
 # SW0317's udev mount.sh puts the first partition of a card or stick with several in a folder of its own
 # (sdcard0/p1, usbstorage1/p1; SW0318 had sdcard0p1, usbstorage1p1), and mounts them all read-only (-r).
@@ -21,7 +21,9 @@ MEDIA="/media/sdcard0 /media/sdcard0/p1 /media/sdcard1 /media/hub_sdcard0 /media
 # Logs on /storage. Each file is capped: the first WCP_LOG_CAP_KB of a start is kept as .first, the
 # latest as .prev plus the live file. At the next start the three are merged into .1 (first part plus the
 # end), and wcp.log also keeps .2. Worst case for everything together is about 3 MB with the default cap.
-LOGS="wcp.log carplay.log hostapd.log carplayservice.log ssh.log appconnect.log radio.log info.log"
+LOGS="wcp.log carplay.log hostapd.log carplayservice.log ssh.log appconnect.log radio.log info.log vp-player.log"
+# Optional hooks in $W/hooks (a local build's additions; none in the standard image) may name more logs.
+[ -f "$W/hooks/logs" ] && LOGS="$LOGS $(cat "$W/hooks/logs")"
 CAP=$((${WCP_LOG_CAP_KB:-128} * 1024))
 # carplayservice.log (the stock service's own output, only while wcp-debug is on) is far chattier.
 cap_of() { case $1 in carplayservice.log) echo $((CAP * 8)) ;; *) echo "$CAP" ;; esac; }
@@ -336,6 +338,8 @@ watch_cards() {
                 rm -f "$D/ssh-off"; sync
             fi
             [ -n "$tick" ] && [ -f "$m/wcp-ssh-key.pub" ] && ssh_import_key "$m/wcp-ssh-key.pub"
+            # Optional hook: looks at the card itself (read-only) every 10 seconds.
+            [ -n "$tick" ] && [ -f "$W/hooks/card" ] && /bin/sh "$W/hooks/card" "$m"
             # The stock debug switch: /svp/etc/func_env.sh reads /storage/data/debug.flag at boot and starts
             # every stock service with --debug-output kmsg, so their logs reach /var/log/messages. Takes
             # effect from the next boot. Side effect (stock): the app version shown gets "-trace" appended.
@@ -756,7 +760,8 @@ while :; do
         failures=0
         # Before wcpd, so SSH stays up whatever happens to the CarPlay side. Once per start: it keeps
         # listening on the access point's address across plug-ins.
-        [ -n "$ssh_wanted" ] && { ssh_start; ssh_wanted=; }
+        # Optional hook once SSH is up (it returns at once; anything long-running it starts itself).
+        [ -n "$ssh_wanted" ] && { ssh_start; ssh_wanted=; [ -f "$W/hooks/ssh-up" ] && /bin/sh "$W/hooks/ssh-up"; }
         write_env ""
         ( run_wcpd ) </dev/null &
         echo $! > "$R/wcpd-loop.pid"

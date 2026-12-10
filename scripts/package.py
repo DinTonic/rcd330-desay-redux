@@ -19,6 +19,9 @@ put(ROOT + "/src/boot/carplayservice", payload + "/bin/carplayservice")
 put(ROOT + "/src/boot/wcp-init", wcp + "/wcp-init")
 put(ROOT + "/src/boot/wcp.conf", wcp + "/wcp.conf", 0o644)
 put(ROOT + "/src/boot/wcp-hotplug", wcp + "/wcp-hotplug")
+# Root certificates for vp-player to check web servers (docs/carplay-video.md): the tools image's Mozilla bundle
+# (Alpine ca-certificates). The radio has none.
+put("/etc/ssl/certs/ca-certificates.crt", wcp + "/ca.pem", 0o644)
 put(stage + "/libwcp-carplay.so", wcp + "/libwcp-carplay.so")
 put(stage + "/libwcp-appconnect.so", wcp + "/libwcp-appconnect.so")
 put(stage + "/libwcp-radio.so", wcp + "/libwcp-radio.so")
@@ -52,6 +55,16 @@ for name in os.listdir(wcp + "/res"):
 with tarfile.open(svp, "r:gz") as t, open(wcp + "/stock/carplayservice", "wb") as f:
     shutil.copyfileobj(t.extractfile("./bin/carplayservice"), f)
 os.chmod(wcp + "/stock/carplayservice", 0o755)
+
+# A local build's own additions: private/payload/wcp (git-ignored; not part of this repository) is copied over /wcp,
+# keeping each file's mode.
+extra = ROOT + "/private/payload/wcp"
+if os.path.isdir(extra):
+    for d, _, names in os.walk(extra):
+        os.makedirs(wcp + d[len(extra):], exist_ok=True)
+        for n in sorted(names):
+            put(os.path.join(d, n), wcp + d[len(extra):] + "/" + n, os.stat(os.path.join(d, n)).st_mode & 0o777)
+    print("package: private payload added")
 
 args = ["python3", "-I", ROOT + "/tools/svp_inject.py", svp, stage + "/svp.new.bin",
         "--replace", "./bin/carplayservice=" + payload + "/bin/carplayservice"]

@@ -63,6 +63,7 @@ card one copy later. On a card with several partitions, only the first is looked
 | `carplay.log` | The CarPlay service: AirPlay start, session start and end, audio |
 | `hostapd.log` | Phones joining and leaving the access point |
 | `radio.log`, `appconnect.log`, `info.log`, `ssh.log` | The radio app, App-Connect, Settings and SSH |
+| `vp-player.log` | The video player, one block per video: proxy, TLS, relay requests, pipeline, screen, sound, and the details of any crash ([carplay-video.md](carplay-video.md)) |
 | `dmesg.txt`, `dmesg.prev.txt` | Kernel messages from this start and the previous one |
 | `state.txt` | Modules, network, Wi-Fi, Bluetooth, processes, memory and storage |
 | `usb.txt` | Every USB device and its ID |
@@ -91,5 +92,6 @@ the radio (over SSH) overrides them from the next start.
 | `WCP_STANDBY_GRACE` | `120` | Seconds after car-off before the access point and Bluetooth go off |
 | `WCP_MAX_FPS` | `60` | Wireless CarPlay's video frame rate offered to the iPhone (1-60). Stock and wired CarPlay use 30; set 30 here if 60 stutters |
 | `WCP_SSH`, `WCP_LOG_WIFI` | `1`, `1` | SSH, and writing `wifi.txt` |
+| `WCP_VIDEO_PROBE` | empty | Video from the iPhone ([carplay-video.md](carplay-video.md)): empty for none, `play` to play it (**experimental: nothing checks that the car is parked**) |
 | `WCP_RADIO`, `WCP_APPCONNECT`, `WCP_HOTPLUG`, `WCP_INFO` | `1` | The radio, App-Connect, plug-in and System information features |
 | `WCP_UI_PHONES`, `WCP_UI_ADD_PHONE`, `WCP_UI_FORGET`, `WCP_UI_IDLE` | `Phones`, `+ Add phone`, `Forget this phone?`, `CarPlay` | App-Connect labels |

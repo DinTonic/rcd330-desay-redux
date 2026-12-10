@@ -16,3 +16,5 @@ target/
 *.o
 __pycache__/
 .DS_Store
+# Local-only additions (own git repo; never part of this repository)
+/private/
