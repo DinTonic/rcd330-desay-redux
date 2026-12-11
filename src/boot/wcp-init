@@ -21,7 +21,7 @@ MEDIA="/media/sdcard0 /media/sdcard0/p1 /media/sdcard1 /media/hub_sdcard0 /media
 # Logs on /storage. Each file is capped: the first WCP_LOG_CAP_KB of a start is kept as .first, the
 # latest as .prev plus the live file. At the next start the three are merged into .1 (first part plus the
 # end), and wcp.log also keeps .2. Worst case for everything together is about 3 MB with the default cap.
-LOGS="wcp.log carplay.log hostapd.log carplayservice.log ssh.log appconnect.log radio.log info.log vp-player.log"
+LOGS="wcp.log carplay.log hostapd.log carplayservice.log ssh.log appconnect.log radio.log info.log vp-player.log mirror.log"
 # Optional hooks in $W/hooks (a local build's additions; none in the standard image) may name more logs.
 [ -f "$W/hooks/logs" ] && LOGS="$LOGS $(cat "$W/hooks/logs")"
 CAP=$((${WCP_LOG_CAP_KB:-128} * 1024))
@@ -186,6 +186,25 @@ ssh_start() {
     ) </dev/null &
     echo $! > "$R/ssh-loop.pid"
     step "ssh: listening on $WCP_IP:22 for root, $(grep -c . "$D/ssh/authorized_keys" 2>/dev/null || echo 0) key(s)"
+}
+
+# AirPlay screen mirroring (docs/mirroring.md): wcp-mirror advertises "<WCP_NAME> Mirror" through the radio's own
+# mDNSResponder and shows the iPhone's screen with vp-player (speed lock included). Off unless WCP_MIRROR=1. Started
+# once per start, like SSH; it listens on every interface, so it outlasts plug-ins and standby.
+mirror_start() {
+    [ "${WCP_MIRROR:-0}" = 1 ] || return 0
+    [ -x "$W/bin/wcp-mirror" ] || { log "mirror: $W/bin/wcp-mirror missing"; return 0; }
+    (
+        n=0
+        while [ "$n" -lt 5 ]; do
+            WCP_NAME=$WCP_NAME WCP_IFACE=$WCP_IFACE WCP_MIRROR_NAME=${WCP_MIRROR_NAME:-} \
+            WCP_MIRROR_SIZE=${WCP_MIRROR_SIZE:-} WCP_MIRROR_FPS=${WCP_MIRROR_FPS:-} \
+            WCP_MIRROR_DEBUG=${WCP_MIRROR_DEBUG:-} "$W/bin/wcp-mirror" >> "$D/mirror.log" 2>&1
+            n=$((n + 1)); note "mirror: wcp-mirror ended ($n of 5)"; sleep 5
+        done
+    ) </dev/null &
+    echo $! > "$R/mirror-loop.pid"
+    step "mirror: screen mirroring receiver started"
 }
 
 copy_logs() {
@@ -761,7 +780,7 @@ while :; do
         # Before wcpd, so SSH stays up whatever happens to the CarPlay side. Once per start: it keeps
         # listening on the access point's address across plug-ins.
         # Optional hook once SSH is up (it returns at once; anything long-running it starts itself).
-        [ -n "$ssh_wanted" ] && { ssh_start; ssh_wanted=; [ -f "$W/hooks/ssh-up" ] && /bin/sh "$W/hooks/ssh-up"; }
+        [ -n "$ssh_wanted" ] && { ssh_start; ssh_wanted=; [ -f "$W/hooks/ssh-up" ] && /bin/sh "$W/hooks/ssh-up"; mirror_start; }
         write_env ""
         ( run_wcpd ) </dev/null &
         echo $! > "$R/wcpd-loop.pid"

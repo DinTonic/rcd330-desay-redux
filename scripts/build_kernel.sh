@@ -49,4 +49,6 @@ ${CROSS_COMPILE}strip --strip-unneeded /w/stage/libwcp-appconnect.so
 bash /p/scripts/build_radio_libs.sh "$CROSS_COMPILE" /w/stage
 # The video player (docs/carplay-video.md).
 bash /p/scripts/build_vp_player.sh "$CROSS_COMPILE" /w/dl/mbedtls.tar.bz2 /w/mbedtls /w/stage/bin/vp-player
+# AirPlay screen mirroring (docs/mirroring.md).
+bash /p/scripts/build_mirror.sh "$CROSS_COMPILE" /w/dl /w/mirror /w/stage/bin/wcp-mirror
 echo kernel stage complete

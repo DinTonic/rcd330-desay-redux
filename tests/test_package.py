@@ -59,6 +59,12 @@ vp = n["./wcp/bin/vp-player"][1]; e = elf(vp)
 check("vp-player is a dynamic ARM program", bool(e) and e[0] == 40 and 3 in e[1], e)
 vers = sorted({tuple(map(int, v.decode().split("."))) for v in re.findall(rb"GLIBC_([0-9.]+)\0", vp)})
 check("vp-player needs no newer glibc than the radio", bool(vers) and vers[-1] <= (2, 15), vers)
+# AirPlay screen mirroring (docs/mirroring.md).
+wm = n["./wcp/bin/wcp-mirror"][1]; e = elf(wm)
+check("wcp-mirror is a dynamic ARM program", bool(e) and e[0] == 40 and 3 in e[1], e)
+vers = sorted({tuple(map(int, v.decode().split("."))) for v in re.findall(rb"GLIBC_([0-9.]+)\0", wm)})
+check("wcp-mirror needs no newer glibc than the radio", bool(vers) and vers[-1] <= (2, 15), vers)
+check("vp-player has the mirror mode", b"vp-player mirror <fd>" in vp)
 check("CA bundle for vp-player", n.get("./wcp/ca.pem", (None, b""))[1].count(b"-----BEGIN CERTIFICATE-----") > 50)
 check("libwcp-carplay.so has the proxy mode", b"video probe proxy" in n["./wcp/libwcp-carplay.so"][1])
 # The radio program loads libwcp-radio.so in place of libGeneralCtrls-kanzi.so (docs/radio-stations.md): without that need the

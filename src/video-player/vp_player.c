@@ -7,6 +7,9 @@
  *                                   "zoom" (as a double tap on the picture: fill the screen, or back).
  *                                   Status on stdout: "status prepared=0|1 playing=0|1 pos=<ms> dur=<ms>", "ended",
  *                                   "error net|media <text>". Diagnostics on stderr.
+ *   vp-player mirror <fd>           Show a live H.264 stream (Annex B) read from <fd>: AirPlay screen mirroring, from
+ *                                   wcp-mirror (src/mirror/wcp_mirror.c). Commands and status as for play; it ends
+ *                                   ("ended") when the stream does. No network, no sound; the speed lock as for play.
  *
  * Network. The radio has no internet of its own; the iPhone offers an HTTPS CONNECT proxy through itself
  * (setProxyParameters, recorded on the car 2 December 2026): proxyUrl https://[<iPhone link-local IPv6>], proxyPort,
@@ -542,6 +545,7 @@ static int cmd_fetch(const char *url, long want) {
 
 /* ------------------------------------------------------------------ the relay GStreamer reads from */
 static const char *media_url;
+static int mirror_fd = -1;   /* mirror mode: the stream's fd (cmd_play) */
 static volatile int relay_errors;
 
 /* Index-at-end MP4s are served index first (vp_mp4.c). The first request probes the file; VP_FASTSTART=0 skips it. */
@@ -1669,7 +1673,8 @@ static int cmd_play(const char *url, long start_ms) {
     say("speed lock: not built in (VP_SPEED_LOCK=0)");
 #endif
     media_url = url;
-    if (hls_probe(url)) { start_ms = 0; seeked = 1; }   /* HLS: from the live edge (or the start), no seek */
+    if (mirror_fd >= 0) { start_ms = 0; seeked = 1; }   /* live: no seek, no probe */
+    else if (hls_probe(url)) { start_ms = 0; seeked = 1; }   /* HLS: from the live edge (or the start), no seek */
     {   /* The video branch's end. The picture's height picks the path (car runs, 9 December 2026, a CarTV screen cast):
          * vpe takes at most about 1080 lines of input, so 592x1280 through it lost its bottom, looked narrow and was
          * garbled; straight into the sink (direct) it was whole. So HLS taller than 1080 goes direct, with the frame
@@ -1680,24 +1685,35 @@ static int cmd_play(const char *url, long start_ms) {
          * HLS 0, else 1), VP_QUEUE_MS the video queue (live HLS 1000, else 3000). */
         const char *sync = getenv("VP_SINK_SYNC"), *q = getenv("VP_QUEUE_MS");
         const char *props = getenv("VP_DEC_PROPS"), *d = getenv("VP_DIRECT"), *h = getenv("VP_HOLD");
-        int live = hls.on && !hls.endlist;
+        int live = (hls.on && !hls.endlist) || mirror_fd >= 0;
         direct = d ? !strcmp(d, "1") : hls.on && hls.height > 1080;
         if (h) n_hold = atoi(h) < 0 ? 0 : atoi(h) > 16 ? 16 : atoi(h);
         /* Frames in display order (hls_probe): the decoder need hold none back. Without that in the stream (CarTV's SPS
          * has no VUI) it holds up to max-reorder-frames (16, about 0.5 s at 30 fps) before showing anything.
          * VP_REORDER_AUTO=0 leaves it. */
         const char *ra = getenv("VP_REORDER_AUTO");
-        int noreorder = hls.on && hls.reorder == 0 && !(ra && !strcmp(ra, "0"));
+        /* Screen mirroring from an iPhone: frames in display order (no B-frames), as a live encoder sends them. */
+        int noreorder = ((hls.on && hls.reorder == 0) || mirror_fd >= 0) && !(ra && !strcmp(ra, "0"));
         snprintf(video_tail, sizeof video_tail, "%s name=vpdec%s%s%s ! waylandsink name=vpsink%s",
                  direct ? "ducatih264dec" : "ducatih264decvpe",
                  noreorder ? (direct ? " max-reorder-frames=0" : " decoder::max-reorder-frames=0") : "",
                  props ? " " : "", props ? props : "", (sync ? !strcmp(sync, "0") : live) ? " sync=false" : "");
         if (direct) say("video: direct (no vpe), holding %d frame(s)", n_hold);
-        queue_ns = (q ? atol(q) : live ? 1000 : 3000) * 1000000LL;
+        queue_ns = (q ? atol(q) : mirror_fd >= 0 ? 500 : live ? 1000 : 3000) * 1000000LL;
         say("video: %s, queue %lld ms", video_tail, queue_ns / 1000000);
     }
-    if ((port = relay_start()) < 0) { printf("error net relay\n"); return 1; }
-    snprintf(local, sizeof local, "http://127.0.0.1:%d/media", port);
+    if (mirror_fd >= 0) {
+        /* The stream as it comes: no relay. A VP_PIPELINE gets the fd's number for %s ("fdsrc fd=%s ! ..."). */
+        snprintf(local, sizeof local, "%d", mirror_fd);
+        if (!tpl) {
+            snprintf(full, sizeof full, "fdsrc fd=%%s ! video/x-h264,stream-format=byte-stream ! h264parse ! "
+                     "queue max-size-buffers=0 max-size-bytes=0 max-size-time=%lld ! %s", queue_ns, video_tail);
+            tpl = full;
+        }
+    } else {
+        if ((port = relay_start()) < 0) { printf("error net relay\n"); return 1; }
+        snprintf(local, sizeof local, "http://127.0.0.1:%d/media", port);
+    }
     /* Desay's decoder with vpe built in, as the stock media code uses it (libcidana_sdk.so). Car runs, 2 December 2026:
      * the decoder straight into the sink flashed and jumped (the sink shows the decoder's own buffers); this one is clean.
      * vpe stalled after two frames only while our surface was hidden (no frame callbacks). */
@@ -1842,7 +1858,9 @@ static int cmd_play(const char *url, long start_ms) {
         } else end_still = 0;
         end_pos = pos;
         if (!prepared && dur > 0) { prepared = 1; say("prepared: duration %lld ms", (long long)(dur / 1000000)); }
-        if (!prepared && hls.on && video_flowing(p)) { prepared = 1; say("prepared: HLS, video flowing (no duration)"); }
+        if (!prepared && (hls.on || mirror_fd >= 0) && video_flowing(p)) {
+            prepared = 1; say("prepared: %s, video flowing (no duration)", mirror_fd >= 0 ? "mirroring" : "HLS");
+        }
         if (prepared && !video_w && gst.static_pad && gst.current_caps && gst.caps_structure && gst.structure_int) {
             void *dec = gst.bin_get(p, "vpdec"), *pad = dec ? gst.static_pad(dec, "sink") : NULL, *caps = pad ? gst.current_caps(pad) : NULL;
             if (caps) {
@@ -1963,9 +1981,14 @@ int main(int argc, char **argv) {
 #ifdef VP_EXTRA
     { int r = vp_extra_main(argc, argv); if (r >= 0) return r; }
 #endif
-    if (argc < 3 || (strcmp(argv[1], "fetch") && strcmp(argv[1], "play"))) {
-        fprintf(stderr, "usage: vp-player fetch <url> [bytes] | vp-player play <url> [start-ms]\n");
+    if (argc < 3 || (strcmp(argv[1], "fetch") && strcmp(argv[1], "play") && strcmp(argv[1], "mirror"))) {
+        fprintf(stderr, "usage: vp-player fetch <url> [bytes] | vp-player play <url> [start-ms] | vp-player mirror <fd>\n");
         return 2;
+    }
+    if (!strcmp(argv[1], "mirror")) {   /* no network: no proxy, no TLS */
+        if ((mirror_fd = atoi(argv[2])) < 0 || fcntl(mirror_fd, F_GETFD) < 0) { printf("error media fd\n"); return 2; }
+        say("mirror: stream on fd %d", mirror_fd);
+        return cmd_play("mirror", 0);
     }
     load_proxy();
     if (tls_init()) { printf("error net tls\n"); return 1; }
