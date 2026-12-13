@@ -14,6 +14,8 @@
  * FFmpeg's AAC decoder (built in, scripts/build_mirror.sh) and played on ALSA "default", as vp-player plays a video's
  * sound, with the radio switched to its CarPlay media source the same way (FIFO /tmp/run/wcp/video-audio, served by
  * carplayservice's preload). Played as it comes, about 0.1 s behind, as the picture is shown as it comes.
+ * An app that picks the receiver as a speaker (YouTube's AirPlay button) sends sound only, as ALAC (44.1 kHz 16-bit
+ * stereo, 352 samples a frame), decoded with FFmpeg's ALAC decoder and played the same way.
  *
  * Settings (environment; wcp-init passes wcp.conf's):
  *   WCP_MIRROR_NAME    the name on the iPhone (default "<WCP_NAME> Mirror", or "RCD330 Mirror")
@@ -231,20 +233,25 @@ static void dec_close(void) {
     if (au.dec) avcodec_free_context(&au.dec);
     au.ct = 0;
 }
+static const char *ct_name(int ct) { return ct == 8 ? "AAC-ELD" : ct == 4 ? "AAC-LC" : ct == 2 ? "ALAC" : "?"; }
 static int dec_open(int ct) {
-    /* AudioSpecificConfig as UxPlay gives GStreamer: AAC-ELD 44100/2 (ct 8), AAC-LC 44100/2 (ct 4). */
-    static const unsigned char eld[4] = { 0xf8, 0xe8, 0x50, 0x00 }, lc[2] = { 0x12, 0x10 };
-    AVCodec *c = avcodec_find_decoder(AV_CODEC_ID_AAC);
+    /* As UxPlay gives GStreamer: AudioSpecificConfig for AAC-ELD 44100/2 (ct 8) and AAC-LC 44100/2 (ct 4); for ALAC
+     * (ct 2) the 36-byte 'alac' cookie: 352 samples a frame, 16 bits, rice 40/10/14, 2 channels, 44100 Hz. */
+    static const unsigned char eld[4] = { 0xf8, 0xe8, 0x50, 0x00 }, lc[2] = { 0x12, 0x10 },
+        alac[36] = { 0x00, 0x00, 0x00, 0x24, 'a', 'l', 'a', 'c', 0, 0, 0, 0, 0x00, 0x00, 0x01, 0x60, 0x00, 0x10,
+                     0x28, 0x0a, 0x0e, 0x02, 0x00, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x00, 0xac, 0x44 };
+    const unsigned char *x = ct == 8 ? eld : ct == 4 ? lc : alac; int xn = ct == 8 ? 4 : ct == 4 ? 2 : 36;
+    AVCodec *c = avcodec_find_decoder(ct == 2 ? AV_CODEC_ID_ALAC : AV_CODEC_ID_AAC);
     if (!c || !(au.dec = avcodec_alloc_context3(c))) return -1;
-    au.dec->extradata_size = ct == 8 ? 4 : 2;
-    au.dec->extradata = av_mallocz((size_t)au.dec->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
-    memcpy(au.dec->extradata, ct == 8 ? eld : lc, (size_t)au.dec->extradata_size);
+    au.dec->extradata_size = xn;
+    au.dec->extradata = av_mallocz((size_t)xn + AV_INPUT_BUFFER_PADDING_SIZE);
+    memcpy(au.dec->extradata, x, (size_t)xn);
     au.dec->sample_rate = AU_RATE; au.dec->channels = 2;
     if (avcodec_open2(au.dec, c, NULL) < 0) { avcodec_free_context(&au.dec); return -1; }
     if (!au.frame) au.frame = av_frame_alloc();
     if (!au.pkt) au.pkt = av_packet_alloc();
     au.ct = ct;
-    say("sound: decoding %s", ct == 8 ? "AAC-ELD" : "AAC-LC");
+    say("sound: decoding %s", ct_name(ct));
     return 0;
 }
 
@@ -255,11 +262,11 @@ static int16_t to_s16(float v) {
 
 static void audio_frame(const unsigned char *d, int n, int ct) {
     int r;
-    if (ct != 8 && ct != 4) { if (!au.bad++) say("sound: format %d not played", ct); return; }
+    if (ct != 8 && ct != 4 && ct != 2) { if (!au.bad++) say("sound: format %d not played", ct); return; }
     /* UxPlay's checks (renderers/audio_renderer.c): an AAC-ELD frame starts 0x8c-0x8e (0x80-0x82 from iOS 9 and 10). */
     if (ct == 8 && (d[0] & 0xf0) != 0x80) { if (!au.bad++) say("sound: frame starting 0x%02x skipped", d[0]); return; }
     pthread_mutex_lock(&au.lock);
-    if (au.ct != ct) { dec_close(); if (dec_open(ct)) { say("sound: no AAC decoder"); goto out; } }
+    if (au.ct != ct) { dec_close(); if (dec_open(ct)) { say("sound: no %s decoder", ct_name(ct)); goto out; } }
     au.pkt->data = (uint8_t *)d; au.pkt->size = n;
     if ((r = avcodec_send_packet(au.dec, au.pkt)) < 0) { if (!au.bad++) say("sound: frame not decoded (%d)", r); goto out; }
     while (avcodec_receive_frame(au.dec, au.frame) == 0) {
@@ -272,6 +279,9 @@ static void audio_frame(const unsigned char *d, int n, int ct) {
             } else if (f->format == AV_SAMPLE_FMT_S16P) {
                 o[0] = (int16_t)(((int16_t *)f->extended_data[0])[i] * au.gain);
                 o[1] = (int16_t)(((int16_t *)f->extended_data[ch - 1])[i] * au.gain);
+            } else if (f->format == AV_SAMPLE_FMT_S16) {
+                o[0] = (int16_t)(((int16_t *)f->extended_data[0])[i * f->channels] * au.gain);
+                o[1] = (int16_t)(((int16_t *)f->extended_data[0])[i * f->channels + ch - 1] * au.gain);
             } else { o[0] = o[1] = 0; }
             au.head++;
         }

@@ -29,15 +29,16 @@ if [ ! -s "$CACHE/libcrypto.a" ] || [ ! -s "$CACHE/libplist-2.0.a" ]; then
         cp src/.libs/libplist-2.0.a "$CACHE/"; cp -r include/plist "$CACHE/include/" )
     echo "$sum" > "$CACHE/deps.md5"
 fi
-fsum=$( (sha256sum "$DL/ffmpeg.tar.xz" | cut -d" " -f1; echo "ffmpeg v1") | md5sum | cut -d" " -f1)
+fsum=$( (sha256sum "$DL/ffmpeg.tar.xz" | cut -d" " -f1; echo "ffmpeg v2 aac alac") | md5sum | cut -d" " -f1)
 if [ "$(cat "$CACHE/ff.md5" 2>/dev/null)" != "$fsum" ] || [ ! -s "$CACHE/ff/lib/libavcodec.a" ]; then
     rm -rf "$CACHE/ff"
     (   cd "$B"; tar -xJf "$DL/ffmpeg.tar.xz"; cd ffmpeg-*
-        # The AAC decoder (it does AAC-ELD) and what it needs, nothing else: no formats, devices or filters.
+        # The AAC decoder (it does AAC-ELD, the mirroring sound) and ALAC (sound sent to it as an AirPlay speaker), and what
+        # they need, nothing else: no formats, devices or filters.
         ./configure --prefix="$CACHE/ff" --enable-cross-compile --cross-prefix="$T" --arch=arm --cpu=cortex-a15 \
             --target-os=linux --enable-pic --disable-everything --disable-autodetect --disable-programs --disable-doc \
             --disable-avdevice --disable-avformat --disable-swscale --disable-postproc --disable-avfilter \
-            --disable-swresample --disable-network --enable-decoder=aac --enable-static --disable-shared \
+            --disable-swresample --disable-network --enable-decoder=aac --enable-decoder=alac --enable-static --disable-shared \
             > "$CACHE/ffmpeg.log" 2>&1 || { tail -40 ffbuild/config.log; exit 1; }
         { make -j"$(nproc)" && make install; } >> "$CACHE/ffmpeg.log" 2>&1 || { tail -40 "$CACHE/ffmpeg.log"; exit 1; } )
     echo "$fsum" > "$CACHE/ff.md5"
