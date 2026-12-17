@@ -54,8 +54,10 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <time.h>
+#include <math.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include <spawn.h>
 
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/debug.h"
@@ -80,6 +82,16 @@ static void say(const char *fmt, ...) {
     fprintf(stderr, "[vp %ld.%03ld] %s\n", (long)(t.tv_sec - t0.tv_sec) - (t.tv_nsec < t0.tv_nsec),
             ((t.tv_nsec - t0.tv_nsec + 1000000000L) % 1000000000L) / 1000000L, b);
 }
+#define NOTE_WHO "vp"
+/* A few key lines also go to VP_INFO_FILE (default /tmp/vp-info.log, RAM, appended): the player's log on /storage is
+ * capped, and a run's first lines were lost under its TLS lines (car, 15 December 2026). */
+static void note(const char *fmt, ...) {
+    va_list ap; FILE *f; const char *path = getenv("VP_INFO_FILE");
+    if (!(f = fopen(path && *path ? path : "/tmp/vp-info.log", "a"))) return;
+    fprintf(f, "[%s %ld] ", NOTE_WHO, (long)time(NULL));
+    va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
+    fputc('\n', f); fclose(f);
+}
 static const char *tls_err(int r) { static __thread char b[160]; mbedtls_strerror(r, b, sizeof b); return b; }
 
 /* ------------------------------------------------------------------ proxy settings */
@@ -92,10 +104,11 @@ static int unhex(const char *s, unsigned char *o, size_t max) {
     while (s[0] && s[1] && n < max) { if (sscanf(s, "%2x", &v) != 1) return -1; o[n++] = (unsigned char)v; s += 2; }
     return (int)n;
 }
+static int load_proxy_quiet;   /* set while proxy_renewed() polls the file */
 static void load_proxy(void) {
     const char *path = getenv("VP_PROXY_FILE"); FILE *f; char line[512];
     if (!path) path = "/tmp/run/wcp/video-proxy";
-    if (!(f = fopen(path, "r"))) { say("no proxy file %s: connecting directly", path); return; }
+    if (!(f = fopen(path, "r"))) { if (!load_proxy_quiet) say("no proxy file %s: connecting directly", path); return; }
     while (fgets(line, sizeof line, f)) {
         char *v = strchr(line, '='); int n;
         if (!v) continue;
@@ -109,8 +122,30 @@ static void load_proxy(void) {
     }
     fclose(f);
     proxy.on = proxy.host[0] && proxy.port > 0 && proxy.psk_len && proxy.id_len;
-    say(proxy.on ? "proxy [%s%%%u]:%d, key %u bytes, identity %u bytes%s" : "proxy file incomplete; connecting directly",
+    if (!load_proxy_quiet) say(proxy.on ? "proxy [%s%%%u]:%d, key %u bytes, identity %u bytes%s" : "proxy file incomplete; connecting directly",
         proxy.host, proxy.scope, proxy.port, (unsigned)proxy.psk_len, (unsigned)proxy.id_len, proxy.auth[0] ? ", with login" : "");
+}
+
+/* After a refused connection: waits up to VP_PROXY_WAIT_MS (default 20000) for the receiver to write different proxy
+ * details (a new CarPlay session) and loads them. 1 if they changed. One thread at a time; the others then see the
+ * new port at once. */
+static int proxy_renewed(int failed_port) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    const char *w = getenv("VP_PROXY_WAIT_MS"); long wait_ms = w ? atol(w) : 20000, t; int port, changed = 0;
+    unsigned char psk[sizeof proxy.psk];
+    pthread_mutex_lock(&lock);
+    if (proxy.port != failed_port) { pthread_mutex_unlock(&lock); return 1; }   /* another thread already renewed it */
+    port = proxy.port; memcpy(psk, proxy.psk, sizeof psk);
+    say("proxy: waiting up to %ld ms for new details from the iPhone", wait_ms);
+    for (t = 0; t <= wait_ms && !changed; t += 250) {
+        load_proxy_quiet = 1; load_proxy(); load_proxy_quiet = 0;
+        changed = proxy.on && (proxy.port != port || memcmp(psk, proxy.psk, sizeof psk));
+        if (!changed) usleep(250000);
+    }
+    if (changed) say("proxy: new details after %ld ms: [%s%%%u]:%d", t, proxy.host, proxy.scope, proxy.port);
+    else say("proxy: no new details");
+    pthread_mutex_unlock(&lock);
+    return changed;
 }
 
 /* ------------------------------------------------------------------ TLS */
@@ -431,7 +466,13 @@ static conn *open_origin(const char *host, int port, int tls) {
             if (c->fd >= 0) { close(c->fd); c->fd = -1; }
             if (!(c->pconf = psk_conf_new(v))) continue;
             say("proxy: connecting to [%s%%%u]:%d", proxy.host, proxy.scope, proxy.port);
-            if ((c->fd = tcp_connect(proxy.host, proxy.port, proxy.scope)) < 0) { say("proxy: connect failed: %s", strerror(errno)); goto fail; }
+            if ((c->fd = tcp_connect(proxy.host, proxy.port, proxy.scope)) < 0) {
+                int failed = proxy.port;
+                say("proxy: connect failed: %s", strerror(errno));
+                /* The iPhone restarts CarPlay, and with it the proxy on a new port, when an app picks another AirPlay
+                 * receiver (car, 15 December 2026: Plex to wcp-mirror). Wait for the new details and try them. */
+                if (!proxy_renewed(failed) || (c->fd = tcp_connect(proxy.host, proxy.port, proxy.scope)) < 0) goto fail;
+            }
             say("proxy: trying %d: %s", v, psk_variants[v].name);
             vp_external_psk_hash = psk_variants[v].sha384 ? PSA_ALG_SHA_384 : PSA_ALG_SHA_256;
             mbedtls_ssl_init(&c->outer); c->outer_on = 1;
@@ -716,7 +757,7 @@ static int fetch_mem(const char *url, const char *range, char *out, size_t max) 
     char head[16384]; size_t hl, got; int status; conn *c; struct membuf m = { out, 0, max };
     out[0] = 0;
     if (!(c = http_get(url, range, head, sizeof head, &hl, &got, &status))) return -1;
-    if (status != 200 && status != 206) { say("hls: answer %d for %s", status, url); c_close(c); return -1; }
+    if (status != 200 && status != 206) { say("hls: answer %d for %.*s", status, (int)strcspn(url, "?"), url); c_close(c); return -1; }
     body_pump(c, head, hl, got, mem_fn, &m);
     c_close(c);
     return (int)m.n;
@@ -735,10 +776,12 @@ static void url_join(const char *base, const char *ref, char *out, size_t max) {
 }
 #define HLS_MAX_SEG 64
 static struct {
-    int on, ts, endlist, width, height, reorder; double target; long first, last;   /* reorder: -1 not known */   /* first: sequence number of seg[0]; last: of the list's last */
+    int on, ts, mkv, opus, endlist, width, height, reorder;
+    long total_ms, off_ms;   /* on demand: the whole length, and where the first segment played starts (#EXTINF) */ double target; long first, last;   /* reorder: -1 not known */   /* first: sequence number of seg[0]; last: of the list's last */
     int nseg; char media[2300], init[2300], seg[HLS_MAX_SEG][1200];
 } hls;
 static char hls_text[262144];
+static int opus_head(const unsigned char *h, int n);   /* Opus sound, below */
 static void hls_log(const char *what, const char *t) {
     int lines = 0;
     while (*t && lines < 40) { size_t l = strcspn(t, "\r\n"); if (l) { say("hls %s: %.*s", what, (int)(l > 300 ? 300 : l), t); lines++; }
@@ -850,14 +893,26 @@ static int fmp4_reorders(const unsigned char *d, long n) {
     }
     return seen ? 0 : -1;
 }
+/* fetch_mem, tried again every second for up to VP_HLS_RETRY_S seconds (default 20) while it fails: the iPhone's
+ * proxy restarting with CarPlay (car 15 December 2026: the first fetch of Plex's playlist failed in the handshakes,
+ * and the playlist was then taken for a file and given to qtdemux). */
+static int fetch_mem_retry(const char *url, const char *range, char *out, size_t max) {
+    const char *e = getenv("VP_HLS_RETRY_S"); int n, tries = 0, lim = e ? atoi(e) : 20;
+    while ((n = fetch_mem(url, range, out, max)) < 0 && ++tries <= lim) {
+        if (tries == 1) say("hls: fetch failed; trying again every second for up to %d s", lim);
+        sleep(1);
+    }
+    if (tries && n >= 0) say("hls: fetched after %d tries", tries);
+    return n;
+}
 /* Is url an HLS playlist? If so, picks the variant, reads its playlist and tells TS from fragmented MP4. 1 yes, 0 no. */
-static int hls_probe(const char *url) {
+static int hls_probe(const char *url, long start_ms) {
     int n;
     if (getenv("VP_HLS") && !strcmp(getenv("VP_HLS"), "0")) return 0;
-    if (fetch_mem(url, "bytes=0-16383", hls_text, 16384) < 7 || strncmp(hls_text + strspn(hls_text, "\xef\xbb\xbf \r\n"), "#EXTM3U", 7))
+    if (fetch_mem_retry(url, "bytes=0-16383", hls_text, 16384) < 7 || strncmp(hls_text + strspn(hls_text, "\xef\xbb\xbf \r\n"), "#EXTM3U", 7))
         return 0;
-    if ((n = fetch_mem(url, NULL, hls_text, sizeof hls_text)) < 0) return 0;
-    say("hls: %s is an HLS playlist (%d bytes)", url, n);
+    if ((n = fetch_mem_retry(url, NULL, hls_text, sizeof hls_text)) < 0) return 0;
+    say("hls: %.*s is an HLS playlist (%d bytes)", (int)strcspn(url, "?"), url, n);
     hls_log("playlist", hls_text);
     snprintf(hls.media, sizeof hls.media, "%s", url);
     if (strstr(hls_text, "#EXT-X-STREAM-INF")) {   /* a master playlist: the best variant under the cap, not HEVC */
@@ -878,8 +933,8 @@ static int hls_probe(const char *url) {
         }
         if (!best_uri[0] && !low_uri[0]) { say("hls: no H.264 variant (HEVC cannot be decoded here)"); return 0; }
         url_join(url, best_uri[0] ? best_uri : low_uri, hls.media, sizeof hls.media);
-        say("hls: variant %ld bit/s: %s", best_uri[0] ? best : low, hls.media);
-        if ((n = fetch_mem(hls.media, NULL, hls_text, sizeof hls_text)) < 0) return 0;
+        say("hls: variant %ld bit/s: %.*s", best_uri[0] ? best : low, (int)strcspn(hls.media, "?"), hls.media);
+        if ((n = fetch_mem_retry(hls.media, NULL, hls_text, sizeof hls_text)) < 0) return 0;
         hls_log("variant", hls_text);
     }
     if (hls_parse(hls_text, -1) || !hls.nseg) { say("hls: no segments"); return 0; }
@@ -887,8 +942,29 @@ static int hls_probe(const char *url) {
     if (hls.init[0]) {
         /* The picture size, from the video track's tkhd (its last 8 bytes: width and height in 16.16): a frame
          * taller than vpe takes goes the direct way (cmd_play). */
-        static char init[65536]; int n = fetch_mem(hls.init, NULL, init, sizeof init), i;
-        for (i = 4; i + 4 <= n; i++) {
+        static char init[65536]; int n = fetch_mem_retry(hls.init, NULL, init, sizeof init), i;
+        /* Matroska (EBML magic): Plex's transcoder serves HLS with a Matroska header and clusters as segments (car,
+         * 15 December 2026, Plex for iOS over AirPlay); matroskademux reads that as one stream. */
+        hls.mkv = n >= 4 && !memcmp(init, "\x1a\x45\xdf\xa3", 4);
+        if (hls.mkv) hls.reorder = -1;   /* not known: the decoder keeps its own frame reordering */
+        if (hls.mkv) {   /* the tracks' codec IDs (EBML element 0x86, an ASCII string such as V_MPEG4/ISO/AVC or A_AAC) */
+            char ids[200] = ""; int k;
+            for (k = 0; k + 3 < n; k++) {
+                unsigned char sz = (unsigned char)init[k + 1]; int len = sz & 0x80 ? sz & 0x7f : 0, j, ok = len >= 3;
+                if ((unsigned char)init[k] != 0x86 || !ok || k + 2 + len > n) continue;
+                for (j = 0; j < len && ok; j++) ok = init[k + 2 + j] >= 32 && init[k + 2 + j] < 127;
+                if (ok && (init[k + 2] == 'A' || init[k + 2] == 'V' || init[k + 2] == 'S') && init[k + 3] == '_')
+                    snprintf(ids + strlen(ids), sizeof ids - strlen(ids), "%s%.*s", ids[0] ? ", " : "", len, init + k + 2);
+            }
+            say("hls: Matroska tracks: %s", ids[0] ? ids : "(codec IDs not found)");
+            if (strstr(ids, "A_OPUS")) {   /* its OpusHead (the track's CodecPrivate) sets up the decoder */
+                for (k = 0; k + 19 <= n; k++) if (!memcmp(init + k, "OpusHead", 8)) break;
+                if (k + 19 <= n) { hls.opus = opus_head((const unsigned char *)init + k, n - k); }
+                else say("hls: Opus track without an OpusHead: no sound");
+            }
+            note("Matroska tracks: %s", ids[0] ? ids : "(codec IDs not found)");
+        }
+        for (i = 4; !hls.mkv && i + 4 <= n; i++) {
             const unsigned char *b = (const unsigned char *)init + i - 4; unsigned sz;
             if (memcmp(init + i, "tkhd", 4)) continue;
             sz = (unsigned)b[0] << 24 | (unsigned)b[1] << 16 | (unsigned)b[2] << 8 | b[3];
@@ -898,7 +974,7 @@ static int hls_probe(const char *url) {
         }
         if (hls.height) say("hls: picture %dx%d (init segment)", hls.width, hls.height);
         hls.ts = 0;
-        {   /* Frame reordering, from the newest independent part (or the last segment). */
+        if (!hls.mkv) {   /* Frame reordering, from the newest independent part (or the last segment). */
             static unsigned char piece[1 << 20]; const char *u = hls.nseg ? hls.seg[hls.nseg - 1] : NULL; int k, m;
             if (strstr(hls_text, "#EXT-X-PART:")) {
                 hls_parse_parts(hls_text);
@@ -913,17 +989,105 @@ static int hls_probe(const char *url) {
         char b[16];
         hls.ts = fetch_mem(hls.seg[0], "bytes=0-7", b, sizeof b) > 0 ? (unsigned char)b[0] == 0x47 : strstr(hls.seg[0], ".ts") != NULL;
     }
-    say("hls: %s, %s, last segment %ld, up to %.1f s each, starting at %ld%s%s", hls.ts ? "MPEG-TS" : "fragmented MP4",
+    /* On demand with a start position (the iPhone's Start-Position): from the segment that holds it, counted from the
+     * playlist's durations (#EXTINF), not from the first. */
+    if (hls.endlist) {
+        const char *q = hls_text; double t = 0, t_from = 0; long seq = hls.first, from = -1;
+        while (*q) {
+            size_t l = strcspn(q, "\r\n");
+            if (!strncmp(q, "#EXTINF:", 8)) {
+                double d = atof(q + 8);
+                if (start_ms > 0 && from < 0 && (t + d) * 1000.0 > (double)start_ms) { from = seq; t_from = t; }
+                t += d; seq++;
+            }
+            q += l; while (*q == '\r' || *q == '\n') q++;
+        }
+        hls.total_ms = (long)(t * 1000.0);
+        if (from > hls.first && !hls_parse(hls_text, from) && hls.nseg) {
+            hls.off_ms = (long)(t_from * 1000.0);
+            say("hls: from segment %ld (%ld ms), for the start position %ld ms", from, hls.off_ms, start_ms);
+        }
+        say("hls: %ld ms in all", hls.total_ms);
+    }
+    say("hls: %s, %s, last segment %ld, up to %.1f s each, starting at %ld%s%.*s",
+        hls.mkv ? "Matroska" : hls.ts ? "MPEG-TS" : "fragmented MP4",
         hls.endlist ? "on demand" : "live", hls.last, hls.target, hls.first, hls.init[0] ? ", init " : "",
-        hls.init[0] ? hls.init : "");
+        (int)strcspn(hls.init, "?"), hls.init);
     return hls.on = 1;
 }
 static int send_fn(void *ctx, const unsigned char *b, size_t n) { return send_all(*(int *)ctx, b, n) ? 1 : 0; }
+
+/* The box layout of the first few HLS objects relayed (init segment, first segments), for finding what the radio's
+ * qtdemux (GStreamer 1.2.4) rejects: Plex's fragmented MP4 failed with "This file is invalid" (car, 15 December 2026)
+ * where CarTV's played. Two levels deep (moov, trak, mdia, minf, stbl, mvex, moof, traf), with the version of full
+ * boxes. Logged for the first VP_HLS_BOXES objects (default 3). */
+struct box_tap { int fd; unsigned char b[65536]; size_t n; };
+static int tap_fn(void *ctx, const unsigned char *b, size_t n) {
+    struct box_tap *t = ctx; size_t k = n < sizeof t->b - t->n ? n : sizeof t->b - t->n;
+    memcpy(t->b + t->n, b, k); t->n += k;
+    return send_all(t->fd, b, n) ? 1 : 0;
+}
+static void log_boxes_in(const unsigned char *b, size_t n, int depth, char *out, size_t max) {
+    size_t i = 0;
+    while (i + 8 <= n && strlen(out) + 40 < max) {
+        unsigned long sz = (unsigned long)b[i] << 24 | (unsigned long)b[i + 1] << 16 | (unsigned long)b[i + 2] << 8 | b[i + 3];
+        char ty[5]; int j, full;
+        for (j = 0; j < 4; j++) ty[j] = (b[i + 4 + j] >= 32 && b[i + 4 + j] < 127) ? (char)b[i + 4 + j] : '?';
+        ty[4] = 0;
+        if (sz == 1 && i + 16 <= n) sz = (unsigned long)b[i + 12] << 24 | (unsigned long)b[i + 13] << 16 | (unsigned long)b[i + 14] << 8 | b[i + 15];
+        full = !strcmp(ty, "mvhd") || !strcmp(ty, "tkhd") || !strcmp(ty, "mdhd") || !strcmp(ty, "elst") ||
+               !strcmp(ty, "tfhd") || !strcmp(ty, "tfdt") || !strcmp(ty, "trun") || !strcmp(ty, "trex") ||
+               !strcmp(ty, "sidx") || !strcmp(ty, "ctts") || !strcmp(ty, "stsd") || !strcmp(ty, "mehd") || !strcmp(ty, "emsg");
+        snprintf(out + strlen(out), max - strlen(out), "%s%s(%lu", depth ? " " : " | ", ty, sz);
+        if (full && i + 12 <= n) snprintf(out + strlen(out), max - strlen(out), " v%u f%06x", b[i + 8],
+                                          (unsigned)b[i + 9] << 16 | (unsigned)b[i + 10] << 8 | b[i + 11]);
+        if (!strcmp(ty, "stsd") && i + 24 <= n)   /* the sample entry: avc1, hvc1, mp4a, ... */
+            snprintf(out + strlen(out), max - strlen(out), " %.4s", (const char *)b + i + 20);
+        snprintf(out + strlen(out), max - strlen(out), ")");
+        if (depth < 5 && sz > 8 && (!strcmp(ty, "moov") || !strcmp(ty, "trak") || !strcmp(ty, "mdia") ||
+            !strcmp(ty, "minf") || !strcmp(ty, "stbl") || !strcmp(ty, "mvex") || !strcmp(ty, "moof") ||
+            !strcmp(ty, "traf") || !strcmp(ty, "edts"))) {
+            snprintf(out + strlen(out), max - strlen(out), "[");
+            log_boxes_in(b + i + 8, (i + sz <= n ? sz : n - i) - 8, depth + 1, out, max);
+            snprintf(out + strlen(out), max - strlen(out), "]");
+        }
+        if (sz < 8) { snprintf(out + strlen(out), max - strlen(out), " (bad size)"); break; }
+        if (!strcmp(ty, "mdat")) break;   /* the media: nothing more to see */
+        i += sz;
+    }
+}
+static void log_boxes(const char *what, const unsigned char *b, size_t n) {
+    static char out[8192]; size_t i;
+    out[0] = 0; log_boxes_in(b, n, 0, out, sizeof out);
+    for (i = 0; i < strlen(out); i += 400) say("hls boxes %s%s: %.400s", what, i ? " (more)" : "", out + i);
+}
 /* Streams one URL into GStreamer's connection: 0 done, 1 GStreamer closed, -1 the origin failed. */
 static int hls_stream(int fd, const char *url) {
-    char head[16384]; size_t hl, got; int status, r; conn *c;
-    if (!(c = http_get(url, NULL, head, sizeof head, &hl, &got, &status))) return -1;
-    if (status != 200) { say("hls: answer %d for %s", status, url); c_close(c); return -1; }
+    char head[16384]; size_t hl, got; int status, r, tries = 0; conn *c;
+    /* No connection (the iPhone's proxy restarting with CarPlay, car 15 December 2026: refused, then a few failed
+     * handshakes before the new one answers): tried again for up to VP_HLS_RETRY_S seconds (default 20) before the
+     * segment is skipped, since nothing of it went to GStreamer yet. */
+    const char *e = getenv("VP_HLS_RETRY_S"); int max = e ? atoi(e) : 20;
+    while (!(c = http_get(url, NULL, head, sizeof head, &hl, &got, &status))) {
+        if (++tries > max) return -1;
+        if (tries == 1) say("hls: no connection for a segment; trying again every second for up to %d s", max);
+        sleep(1);
+    }
+    if (tries) say("hls: connected again after %d tries", tries);
+    {   /* the first few objects: their box layout logged (see log_boxes) */
+        static int tapped; const char *e2 = getenv("VP_HLS_BOXES");
+        if (tapped < (e2 ? atoi(e2) : 3)) {
+            static struct box_tap t; char what[32];
+            if (status != 200) { say("hls: answer %d for %.*s", status, (int)strcspn(url, "?"), url); c_close(c); return -1; }
+            t.fd = fd; t.n = 0;
+            r = body_pump(c, head, hl, got, tap_fn, &t);
+            c_close(c);
+            snprintf(what, sizeof what, "#%d (%zu bytes seen)", ++tapped, t.n);
+            log_boxes(what, t.b, t.n);
+            return r;
+        }
+    }
+    if (status != 200) { say("hls: answer %d for %.*s", status, (int)strcspn(url, "?"), url); c_close(c); return -1; }
     r = body_pump(c, head, hl, got, send_fn, &fd);
     c_close(c);
     return r;
@@ -976,7 +1140,8 @@ static void hls_serve(int fd) {
     static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
     char head[200]; long next; int idle = 0, i, r, served = 0;
     pthread_mutex_lock(&one);
-    snprintf(head, sizeof head, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nConnection: close\r\n\r\n", hls.ts ? "video/mp2t" : "video/mp4");
+    snprintf(head, sizeof head, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nConnection: close\r\n\r\n",
+             hls.mkv ? "video/x-matroska" : hls.ts ? "video/mp2t" : "video/mp4");
     if (send_all(fd, head, strlen(head))) goto out;
     if (hls.init[0] && (r = hls_stream(fd, hls.init))) { say("hls: init segment %s", r > 0 ? "not taken" : "failed"); relay_errors += r < 0; goto out; }
     snprintf(hls_used_map, sizeof hls_used_map, "%s", hls.init);
@@ -1118,6 +1283,85 @@ static void find_wayland(void) {
     }
     say("no Wayland socket found; set XDG_RUNTIME_DIR");
 }
+
+/* ------------------------------------------------------------------ on-screen controls (vp_overlay.c)
+ * A tap on the picture shows them; the overlay process draws them, this process handles the touches (touch_thread)
+ * and acts in cmd_play's loop. Two helper processes, both started from this program ("vp-player overlay|audio 3",
+ * the pipe's read end on fd 3), outlive a seek, for which this process starts itself again in place (execv, same
+ * pid): their pipes' write ends stay open across it (VP_OVERLAY_FD, VP_AUDIO_FD), and they end when the last player
+ * process does (end of file). */
+#include "vp_overlay.c"
+extern char **environ;
+static int audio_fd = -1;                         /* the audio process's pipe (Opus sound, 48 kHz stereo S16) */
+static volatile int ov_enabled, ov_vis, ov_press, ov_dragging, pause_req, ov_parent_ready, ov_stop, ov_done;
+static volatile long ov_drag_ms = -1, ov_dur_ms, ov_pos_ms, ov_shown_at, seek_req = -1, seek_rel_req;
+static struct ov_state ov_cur;   /* what the controls show, set by cmd_play's loop, drawn by ov_thread */
+static struct ov_geom ov_g;      /* where the picture is (raise_surface), so that the controls do not zoom with it */
+static pthread_mutex_t ov_lock = PTHREAD_MUTEX_INITIALIZER;
+static pid_t spawn_helper(const char *mode, int *wfd) {
+    int pp[2], r; pid_t pid = 0; posix_spawn_file_actions_t fa; char *argv[4];
+    if (pipe(pp)) return 0;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, pp[0], 3);
+    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);   /* never the receiver's pipes */
+    argv[0] = (char *)"vp-player"; argv[1] = (char *)mode; argv[2] = (char *)"3"; argv[3] = NULL;
+    r = posix_spawn(&pid, "/proc/self/exe", &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(pp[0]);
+    if (r) { say("%s: not started: %s", mode, strerror(r)); close(pp[1]); return 0; }
+    *wfd = pp[1];
+    return pid;
+}
+/* An fd number from the environment that is still open (a helper's pipe, from before an execv), or -1. */
+static int env_fd(const char *name) {
+    const char *e = getenv(name); int fd = e ? atoi(e) : -1;
+    return fd > 2 && fcntl(fd, F_GETFD) >= 0 ? fd : -1;
+}
+static void ov_set(int vis, int playing, long pos, long dur, long drag, int press) {
+    pthread_mutex_lock(&ov_lock);
+    ov_cur.visible = vis; ov_cur.playing = playing; ov_cur.loading = 0; ov_cur.pos_ms = pos; ov_cur.dur_ms = dur;
+    ov_cur.drag_ms = drag; ov_cur.press = press;
+    pthread_mutex_unlock(&ov_lock);
+}
+/* Draws the controls whenever what they show changes, on a subsurface of the sink's own surface (vp_overlay.c),
+ * once the picture is up (ov_parent_ready). The sink's display is its "wayland-display" property (first word: the
+ * wl_display); its wl_surface is window->surface, the window at offset 500 of Desay's GstWaylandSink and the surface
+ * at 0xc of it (libgstwaylandsink.so gst_wayland_sink_render, REA 16 December 2026: the frames are attached there). */
+static void *ov_thread(void *pipeline) {
+    struct ov_state shown; struct ov_geom gshown; void *sink, *ds = NULL, *win, *parent; int dirty = 1;
+    thread_setup("vp-controls");
+    while (!ov_stop && !ov_parent_ready) usleep(100000);
+    if (ov_stop) goto out;
+    if (!(sink = gst.bin_get(pipeline, "vpsink"))) { say("controls: no sink"); goto out; }
+    gst.obj_get(sink, "wayland-display", &ds, NULL);
+    win = *(void **)((char *)sink + 500);
+    parent = win ? *(void **)((char *)win + 0xc) : NULL;
+    if (!ds || !*(void **)ds || !parent) { say("controls: the sink's display or surface not found"); goto out; }
+    if (ov_attach(*(void **)ds, parent)) { say("controls: not shown"); ov_detach(); goto out; }
+    memset(&shown, -1, sizeof shown); memset(&gshown, 0, sizeof gshown);
+    while (!ov_stop) {
+        struct ov_state st; struct ov_geom g;
+        pthread_mutex_lock(&ov_lock); st = ov_cur; g = ov_g; pthread_mutex_unlock(&ov_lock);
+        if (st.visible != shown.visible || st.playing != shown.playing || st.press != shown.press || st.drag_ms != shown.drag_ms ||
+            st.dur_ms != shown.dur_ms || (st.pos_ms + 500) / 1000 != (shown.pos_ms + 500) / 1000 || memcmp(&g, &gshown, sizeof g))
+            dirty = 1;
+        if (dirty && ov_present(&st, &g, 0)) { dirty = 0; shown = st; gshown = g; }
+        usleep(100000);
+    }
+    ov_detach();
+out:
+    ov_done = 1;
+    return NULL;
+}
+static void audio_start(void) {
+    char b[24]; pid_t pid;
+    if ((audio_fd = env_fd("VP_AUDIO_FD")) >= 0) return;
+    if (!(pid = spawn_helper("audio", &audio_fd))) return;
+    snprintf(b, sizeof b, "%d", audio_fd); setenv("VP_AUDIO_FD", b, 1);
+    say("audio: process %d holds the sound output", (int)pid);
+}
+
 static int gst_load(void) {
     static const char *libs[] = { "/svp/lib/gstreamer/libs/libgstreamer-1.0.so.0", "libgstreamer-1.0.so.0" };
     void *h = NULL; unsigned i;
@@ -1184,6 +1428,9 @@ static int video_w, video_h, told_crop;
  * picture's sides (or top and bottom) to lose the black bands, as VP_FILL does; the next double tap goes back. A new
  * picture (HLS restart) starts unzoomed. */
 static volatile int zoom_on, zoom_req;
+/* A long press on the picture (VP_STOP_PRESS_MS, default 1500, without moving) stops the video: the only way to stop
+ * one the iPhone no longer controls (wcp-mirror's detached video). */
+static volatile int stop_req;
 #define VP_ZOOM_EXTRA 30   /* the double-tap zoom goes this many percent past fill */
 static int via_vpe;   /* the pipeline scales with vpe: the buffer is the whole picture, already scaled */
 static int direct;    /* the decoder straight into the sink, no vpe (tall HLS, cmd_play) */
@@ -1196,9 +1443,20 @@ static struct { unsigned id; double op; } hidden[MAX_HIDDEN];
 static int n_hidden;
 static int (*ilm_opacity)(unsigned, double);
 static int (*ilm_commit)(void);
+static int ilm_ready;   /* ilm_init done (raise_surface or restore_others) */
 static void restore_others(void) {
     int i;
-    if (!n_hidden || !ilm_opacity || !ilm_commit) return;
+    if (!n_hidden) return;
+    if (!ilm_opacity || !ilm_commit) {   /* a run started again for a seek may end before it raised its picture */
+        void *h = dlopen("libilmControl.so.1.9.1", RTLD_NOW | RTLD_GLOBAL); int (*init)(void);
+        init = h ? (int (*)(void))dlsym(h, "ilm_init") : NULL;
+        if (init && (ilm_ready || !init())) {
+            ilm_ready = 1;
+            ilm_opacity = (int (*)(unsigned, double))dlsym(h, "ilm_surfaceSetOpacity");
+            ilm_commit = (int (*)(void))dlsym(h, "ilm_commitChanges");
+        }
+        if (!ilm_opacity || !ilm_commit) { say("ILM: not loaded: %d surface(s) left hidden", n_hidden); return; }
+    }
     for (i = 0; i < n_hidden; i++) ilm_opacity(hidden[i].id, hidden[i].op);
     ilm_commit();
     say("ILM: %d other surface(s) shown again", n_hidden);
@@ -1279,9 +1537,7 @@ static int raise_surface(void) {
     props = (int (*)(t_s, void *))dlsym(RTLD_DEFAULT, "ilm_getPropertiesOfSurface");
     if (getenv("VP_RECT")) sscanf(getenv("VP_RECT"), "%u,%u,%u,%u", &rx, &ry, &rw, &rh);
     if (!ilm_init || !all || !on_layer || !set_order || !visible || !opacity || !commit || !add) { say("ILM functions missing"); return 1; }
-    {   static int ilm_ready;
-        if (!ilm_ready) { if (ilm_init()) { say("ilm_init failed"); return 0; } ilm_ready = 1; }
-    }
+    if (!ilm_ready) { if (ilm_init()) { say("ilm_init failed"); return 0; } ilm_ready = 1; }
     if (!all(&n, &ids) && n > 0) {
         char line[600]; size_t used = 0;
         for (i = 0; i < n && used < sizeof line - 16; i++) {
@@ -1359,6 +1615,12 @@ static int raise_surface(void) {
             }
             if (hid) ilm_commit();
         }
+        if (u[4] && u[5]) {   /* for the controls (vp_overlay.c): the picture's buffer, the part shown, and where */
+            pthread_mutex_lock(&ov_lock);
+            ov_g.pw = u[4]; ov_g.ph = u[5]; ov_g.cx = cx; ov_g.cy = cy; ov_g.cw = cw; ov_g.ch = ch;
+            ov_g.rx = rx; ov_g.ry = ry; ov_g.rw = rw; ov_g.rh = rh;
+            pthread_mutex_unlock(&ov_lock);
+        }
         same = top && op > 0.99 && u[11] && u[6] == rx && u[7] == ry && u[8] == rw && u[9] == rh &&
                (!cw || (u[0] == cx && u[1] == cy && u[2] == cw && u[3] == ch));
         if (same) { free(ids); free(lids); return 1; }
@@ -1416,8 +1678,8 @@ static long now_ms(void) {
 }
 static void *touch_thread(void *unused) {
     struct input_absinfo ax, ay; struct pollfd pf; struct input_event ev[32];
-    int fd, grabbed = 0, refused = 0, btn = 0, was = 0, x = 0, y = 0, dx = 0, dy = 0, tx = 0, ty = 0, moved = 0;
-    long dt = 0, tap_up = 0;
+    int fd, grabbed = 0, refused = 0, btn = 0, was = 0, x = 0, y = 0, dx = 0, dy = 0, tx = 0, ty = 0, moved = 0, hit = OV_NONE;
+    long dt = 0, tap_up = 0, press_ms = getenv("VP_STOP_PRESS_MS") ? atol(getenv("VP_STOP_PRESS_MS")) : 1500;
     (void)unused;
     thread_setup("vp-touch");
     fd = open("/dev/input/touchscreen0", O_RDONLY | O_CLOEXEC);
@@ -1434,6 +1696,11 @@ static void *touch_thread(void *unused) {
             else if (want) { refused = 1; say("touch: could not take it (%s): taps reach the iPhone too", strerror(errno)); }
         }
         if (!want) refused = 0;
+        /* A single tap shows the controls, once no second tap (zoom) came. */
+        if (ov_enabled && tap_up && !btn && now_ms() - tap_up > VP_DOUBLE_MS) {
+            tap_up = 0;
+            if (touch_shown) { ov_vis = 1; ov_shown_at = now_ms(); }
+        }
         if ((r = poll(&pf, 1, 100)) <= 0) { if (r < 0 && errno != EINTR) break; continue; }
         if ((n = (int)read(fd, ev, sizeof ev)) <= 0) { if (n < 0 && errno == EINTR) continue; break; }
         for (i = 0; i < n / (int)sizeof ev[0]; i++) {
@@ -1442,10 +1709,32 @@ static void *touch_thread(void *unused) {
             else if (ev[i].type == EV_ABS && ev[i].code == ABS_Y) y = (int)((long)(ev[i].value - ay.minimum) * 480 / (ay.maximum - ay.minimum + 1));
             else if (ev[i].type == EV_SYN && ev[i].code == SYN_REPORT) {
                 long now = now_ms();
-                if (btn && !was) { dx = x; dy = y; dt = now; moved = 0; }
-                else if (btn) { if (abs(x - dx) > VP_TAP_MOVE || abs(y - dy) > VP_TAP_MOVE) moved = 1; }
-                else if (was) {
-                    if (!touch_shown || moved || now - dt > VP_TAP_MS) tap_up = 0;
+                if (btn && !was) {   /* down */
+                    dx = x; dy = y; dt = now; moved = 0; hit = OV_NONE;
+                    if (ov_vis && touch_shown) {
+                        hit = ov_hit(x, y); ov_shown_at = now;
+                        if (hit == OV_BAR && ov_dur_ms > 0) { ov_dragging = 1; ov_drag_ms = ov_bar_ms(x, ov_dur_ms); }
+                        else ov_press = hit == OV_BAR ? OV_NONE : hit;
+                    }
+                } else if (btn) {    /* moving */
+                    if (abs(x - dx) > VP_TAP_MOVE || abs(y - dy) > VP_TAP_MOVE) moved = 1;
+                    if (ov_dragging) { ov_drag_ms = ov_bar_ms(x, ov_dur_ms); ov_shown_at = now; }
+                    else if (moved && ov_press) ov_press = OV_NONE;
+                }
+                if (btn && !moved && touch_shown && !stop_req && !ov_vis && now - dt >= press_ms) {
+                    stop_req = 1; say("touch: long press on the picture: stopping");
+                } else if (was && !btn) {   /* up */
+                    if (ov_dragging) {   /* let go on the bar: there */
+                        seek_req = ov_drag_ms; ov_dragging = 0; ov_drag_ms = -1; ov_shown_at = now;
+                    } else if (ov_vis && touch_shown) {
+                        int act = moved ? OV_NONE : ov_press;
+                        ov_press = OV_NONE; ov_shown_at = now; tap_up = 0;
+                        if (hit == OV_NONE && !moved && now - dt <= VP_TAP_MS) ov_vis = 0;   /* a tap beside them hides them */
+                        else if (act == OV_CLOSE) { stop_req = 1; say("touch: close"); }
+                        else if (act == OV_PLAY) pause_req = 1;
+                        else if (act == OV_BACK) seek_rel_req = -OV_SKIP_MS;
+                        else if (act == OV_FWD) seek_rel_req = OV_SKIP_MS;
+                    } else if (!touch_shown || moved || now - dt > VP_TAP_MS) tap_up = 0;
                     else if (tap_up && dt - tap_up <= VP_DOUBLE_MS && abs(dx - tx) <= VP_DOUBLE_MOVE && abs(dy - ty) <= VP_DOUBLE_MOVE) {
                         zoom_req = 1; tap_up = 0;
                     } else { tap_up = now; tx = dx; ty = dy; }
@@ -1477,9 +1766,16 @@ static void *kick_thread(void *pipeline) {
     const void *cb_iface = wl ? dlsym(wl, "wl_callback_interface") : NULL;
     void *sink = NULL, *ds = NULL; unsigned long kicks = 0;
     if (!marshal || !flush || !cb_iface) { say("wayland client functions missing (%s); sink not woken", wl ? "symbols" : dlerror()); return NULL; }
+    int (*get_error)(void *) = wl ? (int (*)(void *))dlsym(wl, "wl_display_get_error") : NULL;
+    const char *km = getenv("VP_KICK_MAX_MS"); long max_kicks = (km ? atol(km) : 30000) / 20;
     while (!kick_stop) {
         if (!sink) sink = gst.bin_get(pipeline, "vpsink");
         if (sink && !ds) gst.obj_get(sink, "wayland-display", &ds, NULL);
+        /* Car, 15 December 2026: kicked for 20 s with no frame (input held), the connection broke and libwayland aborted
+         * the whole player in the next request ("Error sending request: Broken pipe"). So: never on a connection with
+         * an error, and at most VP_KICK_MAX_MS (default 30000). */
+        if (ds && *(void **)ds && get_error && get_error(*(void **)ds)) { say("sink's Wayland connection failed: no more waking"); break; }
+        if (kicks >= (unsigned long)max_kicks) { say("sink not shown after %ld ms of waking; given up", max_kicks * 20); break; }
         if (ds && *(void **)ds) {
             marshal(*(void **)ds, 0 /* wl_display.sync */, cb_iface, NULL);
             flush(*(void **)ds);
@@ -1536,6 +1832,184 @@ static const char *audio_sink(void) {
         if (waited) say("audio: waited %ld ms", waited);
     }
     return sink;
+}
+
+/* ------------------------------------------------------------------ Opus sound (Plex's Matroska HLS)
+ * Plex for iOS (its "next" player) has its server send Opus in Matroska (car, 15 December 2026: tracks
+ * V_MPEG4/ISO/AVC, A_OPUS). The radio's GStreamer has no Opus decoder, Desay's ci_ decoders have none either, and its
+ * matroskademux (1.2) does not know Opus: the audio pad comes with no caps. So the pad is linked by name to an appsink,
+ * which hands each Opus packet over at its presentation time (sync), and a thread of ours decodes it with the radio's
+ * libopus (/svp/lib, 1.1.3, the one carplayservice uses for CarPlay's own Opus) and writes it to ALSA, mixed to stereo
+ * 16-bit at 48 kHz. The decoder's set-up comes from the track's OpusHead (RFC 7845): channels, pre-skip, output gain,
+ * and the channel mapping (family 0: mono or stereo; family 1: up to 8, Vorbis order). */
+static struct {
+    int channels, preskip, family, streams, coupled; double gain; unsigned char map[8];
+    volatile int stop, done;
+} op;
+/* Reads an OpusHead (at h, n bytes). 1 if it can be decoded here. */
+static int opus_head(const unsigned char *h, int n) {
+    int i;
+    if (n < 19 || memcmp(h, "OpusHead", 8)) return 0;
+    op.channels = h[9]; op.preskip = h[10] | h[11] << 8;
+    op.gain = pow(10.0, (double)(int16_t)(h[16] | h[17] << 8) / 256.0 / 20.0); op.family = h[18];
+    if (op.channels < 1 || op.channels > 8) { say("hls: Opus with %d channels: no sound", op.channels); return 0; }
+    if (op.family == 0) {
+        if (op.channels > 2) return 0;
+        op.streams = 1; op.coupled = op.channels - 1; op.map[0] = 0; op.map[1] = 1;
+    } else {
+        if (n < 21 + op.channels) return 0;
+        op.streams = h[19]; op.coupled = h[20];
+        for (i = 0; i < op.channels; i++) op.map[i] = h[21 + i];
+    }
+    say("hls: Opus, %d channel(s), mapping family %d (%d stream(s), %d coupled), pre-skip %d, gain %.2f",
+        op.channels, op.family, op.streams, op.coupled, op.preskip, op.gain);
+    return 1;
+}
+/* Left and right weights of each channel, by count, in Vorbis order (RFC 7845 5.1.1.2). */
+static void opus_weights(int ch, float *wl, float *wr) {
+    static const float c = 0.7071f; int i;
+    for (i = 0; i < 8; i++) wl[i] = wr[i] = 0;
+    switch (ch) {
+    case 1: wl[0] = wr[0] = 1; break;
+    case 2: wl[0] = 1; wr[1] = 1; break;
+    case 3: wl[0] = 1; wl[1] = wr[1] = c; wr[2] = 1; break;                                    /* L C R */
+    case 4: wl[0] = 1; wr[1] = 1; wl[2] = c; wr[3] = c; break;                                 /* FL FR RL RR */
+    case 5: wl[0] = 1; wl[1] = wr[1] = c; wr[2] = 1; wl[3] = c; wr[4] = c; break;               /* FL C FR RL RR */
+    case 6: wl[0] = 1; wl[1] = wr[1] = c; wr[2] = 1; wl[3] = c; wr[4] = c; wl[5] = wr[5] = c; break;   /* + LFE */
+    case 7: wl[0] = 1; wl[1] = wr[1] = c; wr[2] = 1; wl[3] = c; wr[4] = c; wl[5] = wr[5] = c * c; wl[6] = wr[6] = c; break;
+    default: wl[0] = 1; wl[1] = wr[1] = c; wr[2] = 1; wl[3] = c; wr[4] = c; wl[5] = c; wr[6] = c; wl[7] = wr[7] = c; break;
+    }
+    {   /* no clipping at full scale: each side's weights sum to at most 1 */
+        float sl = 0, sr = 0;
+        for (i = 0; i < ch; i++) { sl += wl[i]; sr += wr[i]; }
+        for (i = 0; i < ch; i++) { if (sl > 1) wl[i] /= sl; if (sr > 1) wr[i] /= sr; }
+    }
+}
+/* The sound output, in a process of its own ("vp-player audio 3"), claimed early and held until the video ends.
+ * carplayservice opens ALSA "default" (hw:MIB2HiFi) in blocking mode (libcarplayserver PlaybackPcmInit,
+ * snd_pcm_open(..., 0, 0), REA 16 December 2026): while it is held, CarPlay's open waits, and its sound comes back by
+ * itself when it is let go. Handing the video to wcp-mirror ends the CarPlay session, which releases the device for a
+ * few seconds before CarPlay reconnects; this takes it in that gap (tried every 50 ms), so the iPhone's own playback of
+ * the same video (Plex goes on playing on the phone) is not heard over ours (car, 15 December 2026). A process of its
+ * own so that it holds on through a seek, for which the player starts itself again: its pipe (fd 3, 48 kHz stereo
+ * S16) stays open across that, and at its end (the last player gone) the device is let go. */
+static int cmd_audio(int fd) {
+    void *asd = dlopen("libasound.so.2", RTLD_NOW), *pcm = NULL; long tries = 0, frames = 0; int r, carry = 0;
+    const char *dev = getenv("VP_ALSA_DEVICE");
+    int (*a_open)(void **, const char *, int, int); int (*a_params)(void *, int, int, unsigned, unsigned, int, unsigned);
+    int (*a_nonblock)(void *, int); long (*a_write)(void *, const void *, unsigned long); int (*a_recover)(void *, int, int);
+    int (*a_close)(void *); const char *(*a_err)(int);
+    static unsigned char buf[16384];
+    if (!dev) dev = "default";
+    if (!asd) { say("audio: libasound not loaded: no sound"); return 1; }
+    a_open = (int (*)(void **, const char *, int, int))dlsym(asd, "snd_pcm_open");
+    a_params = (int (*)(void *, int, int, unsigned, unsigned, int, unsigned))dlsym(asd, "snd_pcm_set_params");
+    a_nonblock = (int (*)(void *, int))dlsym(asd, "snd_pcm_nonblock");
+    a_write = (long (*)(void *, const void *, unsigned long))dlsym(asd, "snd_pcm_writei");
+    a_recover = (int (*)(void *, int, int))dlsym(asd, "snd_pcm_recover");
+    a_close = (int (*)(void *))dlsym(asd, "snd_pcm_close");
+    a_err = (const char *(*)(int))dlsym(asd, "snd_strerror");
+    if (!a_open || !a_params || !a_nonblock || !a_write || !a_recover || !a_close || !a_err) { say("audio: libasound lacks a function"); return 1; }
+    for (;;) {
+        struct pollfd pf = { fd, POLLIN, 0 }; ssize_t n;
+        if (!pcm) {   /* not yet ours: tried every 50 ms; the sound meanwhile is read and dropped */
+            if ((r = a_open(&pcm, dev, 0 /* playback */, 1 /* SND_PCM_NONBLOCK */)) < 0) {
+                pcm = NULL;
+                if (!tries++) say("audio: ALSA %s busy (CarPlay's sound); taking it as soon as it is free", dev);
+            } else {
+                a_nonblock(pcm, 0);
+                /* S16_LE (2), RW_INTERLEAVED (3), stereo, 48 kHz, resampling allowed, 0.1 s of buffer */
+                if ((r = a_params(pcm, 2, 3, 2, 48000, 1, 100000)) < 0) { say("audio: ALSA set-up failed (%s)", a_err(r)); a_close(pcm); return 1; }
+                say("audio: ALSA %s taken after %ld ms; CarPlay's sound waits until the video ends", dev, tries * 50);
+                note("audio: output taken after %ld ms (CarPlay's sound held off)", tries * 50);
+            }
+        }
+        if (poll(&pf, 1, pcm ? 1000 : 50) <= 0) continue;
+        if ((n = read(fd, buf + carry, sizeof buf - (size_t)carry)) <= 0) break;   /* every player gone */
+        n += carry;
+        if (pcm) {
+            unsigned long fr = (unsigned long)n / 4; const unsigned char *q = buf;
+            while (fr > 0) {
+                long w = a_write(pcm, q, fr);
+                if (w < 0) { if (a_recover(pcm, (int)w, 1) < 0) { say("audio: ALSA write failed (%s)", a_err((int)w)); break; } continue; }
+                q += w * 4; fr -= (unsigned long)w; frames += w;
+            }
+        }
+        carry = (int)(n % 4);
+        if (carry) memmove(buf, buf + n - carry, (size_t)carry);
+    }
+    if (pcm) a_close(pcm);
+    say("audio: %ld ms played; ALSA given back (CarPlay's sound comes back)", frames / 48);
+    return 0;
+}
+static void *opus_thread(void *pipeline) {
+    void *app = NULL, *lib = NULL, *sink = NULL, *dec = NULL;
+    void *(*pull)(void *) = NULL; void *(*get_buffer)(void *) = NULL; size_t (*buf_size)(void *) = NULL;
+    size_t (*extract)(void *, size_t, void *, size_t) = NULL;
+    void *(*create)(int, int, int, int, const unsigned char *, int *) = NULL;
+    int (*decode)(void *, const unsigned char *, int, float *, int, int) = NULL; void (*destroy)(void *) = NULL;
+    static unsigned char pkt[65536]; static float pcmf[5760 * 8]; static int16_t out[5760 * 2];
+    float wl[8], wr[8]; int err = 0, skip = op.preskip; long packets = 0, frames = 0, dropped = 0;
+    thread_setup("vp-opus");
+    app = dlopen("/svp/lib/gstreamer/libs/libgstapp-1.0.so.0", RTLD_NOW);
+    if (!app) app = dlopen("libgstapp-1.0.so.0", RTLD_NOW);
+    lib = dlopen("/svp/lib/libopus.so.0", RTLD_NOW);
+    if (!lib) lib = dlopen("libopus.so.0", RTLD_NOW);
+    if (!app || !lib) { say("opus: %s not loaded: no sound", !app ? "libgstapp" : "libopus"); goto out; }
+    pull = (void *(*)(void *))dlsym(app, "gst_app_sink_pull_sample");
+    get_buffer = (void *(*)(void *))dlsym(RTLD_DEFAULT, "gst_sample_get_buffer");
+    buf_size = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "gst_buffer_get_size");
+    extract = (size_t (*)(void *, size_t, void *, size_t))dlsym(RTLD_DEFAULT, "gst_buffer_extract");
+    create = (void *(*)(int, int, int, int, const unsigned char *, int *))dlsym(lib, "opus_multistream_decoder_create");
+    decode = (int (*)(void *, const unsigned char *, int, float *, int, int))dlsym(lib, "opus_multistream_decode_float");
+    destroy = (void (*)(void *))dlsym(lib, "opus_multistream_decoder_destroy");
+    if (!pull || !get_buffer || !buf_size || !extract || !create || !decode || !destroy) { say("opus: a function is missing: no sound"); goto out; }
+    if (!(sink = gst.bin_get(pipeline, "vpaudio"))) { say("opus: no appsink: no sound"); goto out; }
+    if (!(dec = create(48000, op.channels, op.streams, op.coupled, op.map, &err)) || err) {
+        say("opus: decoder not made (error %d): no sound", err); dec = NULL; goto out;
+    }
+    opus_weights(op.channels, wl, wr);
+    while (!op.stop) {
+        void *smp = pull(sink), *buf; size_t n; int k, i;
+        if (!smp) break;   /* end of stream, or the pipeline stopping */
+        buf = get_buffer(smp);
+        n = buf ? buf_size(buf) : 0;
+        if (n > sizeof pkt) n = sizeof pkt;
+        if (n) n = extract(buf, 0, pkt, n);
+        gst.unref_message(smp);
+        if (!n) continue;
+        if ((k = decode(dec, pkt, (int)n, pcmf, 5760, 0)) <= 0) { if (packets++ < 3) say("opus: packet not decoded (%d)", k); continue; }
+        packets++;
+        {   /* pre-skip (the encoder's delay) at the stream's start, then to stereo 16-bit */
+            int first = skip < k ? skip : k, m = 0;
+            skip -= first;
+            for (i = first; i < k; i++, m++) {
+                float l = 0, r = 0; const float *f = pcmf + (size_t)i * op.channels; int c;
+                for (c = 0; c < op.channels; c++) { l += f[c] * wl[c]; r += f[c] * wr[c]; }
+                l *= (float)op.gain * 32767.0f; r *= (float)op.gain * 32767.0f;
+                out[m * 2] = l > 32767 ? 32767 : l < -32768 ? -32768 : (int16_t)lrintf(l);
+                out[m * 2 + 1] = r > 32767 ? 32767 : r < -32768 ? -32768 : (int16_t)lrintf(r);
+            }
+            if (!m) continue;
+            if (audio_fd < 0) { dropped += m; continue; }
+            if (!frames) note("audio: Opus decoded (%d channel(s)), to the audio process", op.channels);
+            {   /* to the audio process (cmd_audio), which holds the output */
+                const char *q = (const char *)out; size_t left = (size_t)m * 4;
+                while (left > 0) {
+                    ssize_t w = write(audio_fd, q, left);
+                    if (w < 0 && errno == EINTR) continue;
+                    if (w <= 0) { say("opus: the audio process is gone (%s)", strerror(errno)); audio_fd = -1; break; }
+                    q += w; left -= (size_t)w;
+                }
+                frames += m;
+            }
+        }
+    }
+    say("opus: stopped after %ld packet(s), %ld ms of sound (%ld ms dropped)", packets, frames / 48, dropped / 48);
+out:
+    if (dec && destroy) destroy(dec);
+    op.done = 1;
+    return NULL;
 }
 
 /* The decoder's gate, until it has made its first output. Desay's ducatih264decvpe must see no flush around its set-up:
@@ -1656,6 +2130,7 @@ static int cmd_play(const char *url, long start_ms) {
     unsigned long gate_id = 0; void *gate_pad = NULL; long hold_since = 0;   /* the decoder's gate (gate_cb) */
     int64_t end_pos = -1; int end_still = 0;   /* the end without an EOS */
     struct pollfd in = { 0, POLLIN, 0 }; char line[200]; size_t ll = 0; long ticks = 0;
+    long restart_ms = -1;   /* a seek on the screen in HLS: start again from there (the hls_switch path) */
 #if VP_SPEED_LOCK
     int lock = 1, speed_over = 0;
     {   /* refused while moving, or when the speed cannot be known */
@@ -1674,7 +2149,7 @@ static int cmd_play(const char *url, long start_ms) {
 #endif
     media_url = url;
     if (mirror_fd >= 0) { start_ms = 0; seeked = 1; }   /* live: no seek, no probe */
-    else if (hls_probe(url)) { start_ms = 0; seeked = 1; }   /* HLS: from the live edge (or the start), no seek */
+    else if (hls_probe(url, start_ms)) { start_ms = 0; seeked = 1; }   /* HLS: from the live edge (or the start), no seek */
     {   /* The video branch's end. The picture's height picks the path (car runs, 9 December 2026, a CarTV screen cast):
          * vpe takes at most about 1080 lines of input, so 592x1280 through it lost its bottom, looked narrow and was
          * garbled; straight into the sink (direct) it was whole. So HLS taller than 1080 goes direct, with the frame
@@ -1717,6 +2192,20 @@ static int cmd_play(const char *url, long start_ms) {
     /* Desay's decoder with vpe built in, as the stock media code uses it (libcidana_sdk.so). Car runs, 2 December 2026:
      * the decoder straight into the sink flashed and jumped (the sink shows the decoder's own buffers); this one is clean.
      * vpe stalled after two frames only while our surface was hidden (no frame callbacks). */
+    if (!tpl && hls.on && hls.mkv) {
+        /* HLS in Matroska (Plex): matroskademux's pads are linked by their caps, as tsdemux's below. Only AAC sound is
+         * decoded here; another codec leaves that pad unlinked and the video plays without sound. */
+        int n = snprintf(full, sizeof full, "souphttpsrc location=%%s ! matroskademux name=d "
+                         "d.video_0 ! h264parse ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=%lld ! %s", queue_ns, video_tail);
+        if (hls.opus && !(getenv("VP_AUDIO") && !strcmp(getenv("VP_AUDIO"), "0")))   /* see opus_thread */
+            snprintf(full + n, sizeof full - (size_t)n, " d.audio_0 ! queue name=vpaq max-size-buffers=0 max-size-bytes=0 "
+                     "max-size-time=3000000000 ! appsink name=vpaudio sync=true async=false emit-signals=false");
+        else if (!(getenv("VP_AUDIO") && !strcmp(getenv("VP_AUDIO"), "0")))
+            snprintf(full + n, sizeof full - (size_t)n, " d. ! aacparse name=vpaq ! queue max-size-buffers=0 max-size-bytes=0 "
+                     "max-size-time=3000000000 ! ci_aacdec ! audioconvert ! audioresample ! "
+                     "audio/x-raw,format=S16LE,rate=48000,channels=2 ! %s name=vpaudio async=false", audio_sink());
+        tpl = full;
+    }
     if (!tpl && hls.on && hls.ts) {
         /* HLS in MPEG-TS: tsdemux's pads are linked by their caps (h264parse, aacparse take only their own). The
          * audio branch's first element is vpaq, whose sink tells below whether the stream has sound. */
@@ -1764,10 +2253,26 @@ static int cmd_play(const char *url, long start_ms) {
         gate_hold = start_ms > 0;
         if (gate_hold) say("start position %ld ms: the decoder's input is held until the seek", start_ms);
     }
+    /* The on-screen controls (vp_overlay.c): for every video, not for screen mirroring; VP_CONTROLS=0 leaves them out. */
+    ov_enabled = mirror_fd < 0 && !(getenv("VP_CONTROLS") && !strcmp(getenv("VP_CONTROLS"), "0"));
+    if (getenv("VP_HIDDEN")) {   /* started again for a seek: the surfaces the last run hid, and their opacity */
+        const char *h = getenv("VP_HIDDEN"); unsigned id; double o; int used;
+        while (n_hidden < MAX_HIDDEN && sscanf(h, "%u:%lf%n", &id, &o, &used) == 2) {
+            hidden[n_hidden].id = id; hidden[n_hidden].op = o; n_hidden++;
+            h += used; if (*h == ',') h++;
+        }
+        unsetenv("VP_HIDDEN");
+        say("ILM: %d surface(s) hidden by the run before", n_hidden);
+    }
     {   /* see kick_thread */
         pthread_t kt;
         if (!pthread_create(&kt, NULL, kick_thread, p)) pthread_detach(kt);
         if (!pthread_create(&kt, NULL, touch_thread, NULL)) pthread_detach(kt);
+        if (ov_enabled && !pthread_create(&kt, NULL, ov_thread, p)) pthread_detach(kt); else ov_done = 1;
+        if (hls.opus && !(getenv("VP_AUDIO") && !strcmp(getenv("VP_AUDIO"), "0"))) {
+            audio_start();
+            if (!pthread_create(&kt, NULL, opus_thread, p)) pthread_detach(kt);
+        }
     }
     gst.set_state(p, GST_STATE_PLAYING);
     for (;;) {
@@ -1786,7 +2291,10 @@ static int cmd_play(const char *url, long start_ms) {
                     say("rate -> %s", playing ? "playing" : "paused");
                 } else if (!strncmp(line, "seek ", 5)) {
                     long ms = atol(line + 5);
-                    if (gate_id && !prepared) {   /* too soon to seek: it becomes the start position */
+                    if (hls.on) {   /* one relayed stream from the chosen segment: it cannot seek (car, 15 December 2026:
+                                     * a seek before the first frame held the decoder's input for good) */
+                        say("seek %ld ms ignored: HLS plays on from where it started", ms);
+                    } else if (gate_id && !prepared) {   /* too soon to seek: it becomes the start position */
                         start_ms = ms; seeked = 0; gate_hold = 1;
                         say("seek %ld ms: the new start position, the decoder's input held", ms);
                     } else if (gate_id) {   /* before the decoder's first output: through the gate */
@@ -1812,15 +2320,35 @@ static int cmd_play(const char *url, long start_ms) {
         }
         /* The stream's picture changed (hls_switch): start again in place. The same process, so the receiver's pipes
          * and the iPhone's session go on; the new run reads the new init segment and sizes the pipeline for it. */
-        if (hls_switch) {
-            say("hls: the picture changed: starting again for it");
-            kick_stop = 1; usleep(60000);
-            restore_others();   /* the new run hides them again; it must not remember them hidden */
+        if (hls_switch || restart_ms >= 0) {
+            char start[24], *nargv[5];
+            ov_stop = 1;
+            { int w; for (w = 0; w < 20 && !ov_done; w++) usleep(50000); }   /* the controls' subsurface taken away */
+            if (restart_ms >= 0) {   /* a seek: CarPlay's surfaces stay hidden, the next run is told their opacity */
+                char hb[600]; size_t used = 0; int j;
+                say("hls: starting again from %ld ms (seek)", restart_ms);
+                hb[0] = 0;
+                for (j = 0; j < n_hidden && used < sizeof hb - 40; j++)
+                    used += (size_t)snprintf(hb + used, sizeof hb - used, "%s%u:%.3f", j ? "," : "", hidden[j].id, hidden[j].op);
+                if (n_hidden) setenv("VP_HIDDEN", hb, 1);
+                kick_stop = 1; usleep(60000);
+            } else {
+                say("hls: the picture changed: starting again for it");
+                kick_stop = 1; usleep(60000);
+                restore_others();   /* the new run hides them again; it must not remember them hidden */
+            }
+            op.stop = 1;
             gst.set_state(p, GST_STATE_NULL);
+            { int w; for (w = 0; w < 20 && hls.opus && !op.done; w++) usleep(50000); }
             hold_release();
             fflush(stdout); fflush(stderr);
-            if (g_argv) execv("/proc/self/exe", g_argv);
+            if (restart_ms >= 0 && g_argv && g_argv[0] && g_argv[1] && g_argv[2]) {
+                snprintf(start, sizeof start, "%ld", restart_ms);
+                nargv[0] = g_argv[0]; nargv[1] = g_argv[1]; nargv[2] = g_argv[2]; nargv[3] = start; nargv[4] = NULL;
+                execv("/proc/self/exe", nargv);
+            } else if (g_argv) execv("/proc/self/exe", g_argv);
             say("hls: starting again failed (%s)", strerror(errno));
+            unsetenv("VP_HIDDEN"); restore_others();
             printf("error media restart\n"); goto quit;
         }
         /* The pipeline. */
@@ -1882,9 +2410,10 @@ static int cmd_play(const char *url, long start_ms) {
             if (ap && !gst.pad_is_linked(ap)) {
                 if (asp) gst.pad_send_event(asp, gst.event_new_eos());
                 say("audio: the file has no sound");
+                note("audio: no sound branch linked (no AAC track)");
             }
             else if (ap && audio_silent) say("audio: the file has sound, but no device for it");
-            else if (ap) { say("audio: playing the file's sound"); audio_source(1); }
+            else if (ap) { say("audio: playing the file's sound"); note("audio: playing the file's sound"); audio_source(1); }
         }
         if (held_seek >= 0 && video_flowing(p)) {
             gst.seek_simple(p, GST_FORMAT_TIME, GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT, (int64_t)held_seek * 1000000);
@@ -1923,6 +2452,34 @@ static int cmd_play(const char *url, long start_ms) {
             quiet_ilm = 1; raise_surface(); quiet_ilm = 0;
         }
         touch_shown = raised && n_hidden > 0;
+        if (stop_req) { printf("ended\n"); fflush(stdout); goto quit; }   /* a long press, or close: as the video's end */
+        if (ov_enabled) {   /* the on-screen controls */
+            long now = now_ms(), rel = (long)(pos / 1000000), ui_dur, ui_pos;
+            /* HLS from a later segment: the position may count from that segment's start (matroskademux in push mode)
+             * or from the film's; taken as the film's when it is near or past where the first segment starts. */
+            ui_dur = hls.on ? hls.total_ms : (long)(dur / 1000000);
+            ui_pos = hls.on && hls.off_ms > 0 && rel + 3000 < hls.off_ms ? hls.off_ms + rel : rel;
+            ov_dur_ms = ui_dur; ov_pos_ms = ui_pos;
+            if (pause_req) {
+                pause_req = 0; playing = !playing; ov_shown_at = now;
+                gst.set_state(p, playing ? GST_STATE_PLAYING : GST_STATE_PAUSED);
+                say("rate -> %s (on the screen)", playing ? "playing" : "paused");
+            }
+            if (!touch_shown) ov_vis = 0;
+            if (ov_vis && playing && !ov_dragging && !ov_press && now - ov_shown_at > 4000) ov_vis = 0;   /* iOS: hidden after a while, not while paused */
+            if (seek_rel_req) { long t = ui_pos + seek_rel_req; seek_rel_req = 0; seek_req = t < 0 ? 0 : t; }
+            if (seek_req >= 0) {
+                long t = seek_req; seek_req = -1;
+                if (ui_dur > 0 && t > ui_dur - 2000) t = ui_dur - 2000;
+                if (t < 0) t = 0;
+                say("seek to %ld ms (on the screen)", t);
+                if (hls.on) restart_ms = t;
+                else if (video_flowing(p))
+                    gst.seek_simple(p, GST_FORMAT_TIME, GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT, (int64_t)t * 1000000);
+            }
+            if (raised) ov_parent_ready = 1;
+            ov_set(ov_vis && touch_shown, playing, ui_pos, ui_dur, ov_dragging ? ov_drag_ms : -1, ov_press);
+        }
         if (zoom_req) {
             zoom_req = 0; zoom_on = !zoom_on;
             say("zoom %s", zoom_on ? "in: the picture fills the screen" : "out: the whole picture");
@@ -1939,7 +2496,11 @@ quit:
     kick_stop = 1; usleep(60000);   /* it checks every 20 ms */
     restore_others();   /* first: stopping the pipeline can hang, and the receiver kills us after 3 s */
     audio_source(0);
+    ov_stop = 1;
+    { int w; for (w = 0; w < 20 && !ov_done; w++) usleep(50000); }   /* the controls' subsurface, before the sink goes */
+    op.stop = 1;
     gst.set_state(p, GST_STATE_NULL);
+    { int w; for (w = 0; w < 20 && hls.opus && !op.done; w++) usleep(50000); }   /* the Opus thread has stopped */
     hold_release();
     say("stopped");
     return 0;
@@ -1977,6 +2538,13 @@ int main(int argc, char **argv) {
         st.ss_sp = alt; st.ss_size = sizeof alt; st.ss_flags = 0; sigaltstack(&st, NULL);
         memset(&sa, 0, sizeof sa); sa.sa_sigaction = crash_signal; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
         for (i = 0; i < 5; i++) sigaction(sigs[i], &sa, NULL);
+    }
+    if (argc >= 3 && !strcmp(argv[1], "audio")) {
+        /* vp-player's own helpers (spawn_helper): only their pipe (fd 3) and stderr (the log) kept, so that no other
+         * process's pipe end (the receiver's, the other helper's) is held open by them. */
+        int fd = atoi(argv[2]), i;
+        for (i = 3; i < 1024; i++) if (i != fd) close(i);
+        return cmd_audio(fd);
     }
 #ifdef VP_EXTRA
     { int r = vp_extra_main(argc, argv); if (r >= 0) return r; }

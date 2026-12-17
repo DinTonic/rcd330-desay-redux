@@ -199,7 +199,8 @@ mirror_start() {
         while [ "$n" -lt 5 ]; do
             WCP_NAME=$WCP_NAME WCP_IFACE=$WCP_IFACE WCP_MIRROR_NAME=${WCP_MIRROR_NAME:-} \
             WCP_MIRROR_SIZE=${WCP_MIRROR_SIZE:-} WCP_MIRROR_FPS=${WCP_MIRROR_FPS:-} \
-            WCP_MIRROR_DEBUG=${WCP_MIRROR_DEBUG:-} "$W/bin/wcp-mirror" >> "$D/mirror.log" 2>&1
+            WCP_MIRROR_DEBUG=${WCP_MIRROR_DEBUG:-} WCP_MIRROR_VIDEO=${WCP_MIRROR_VIDEO:-} \
+            WCP_MIRROR_VIDEO_GRACE=${WCP_MIRROR_VIDEO_GRACE:-} "$W/bin/wcp-mirror" >> "$D/mirror.log" 2>&1
             n=$((n + 1)); note "mirror: wcp-mirror ended ($n of 5)"; sleep 5
         done
     ) </dev/null &

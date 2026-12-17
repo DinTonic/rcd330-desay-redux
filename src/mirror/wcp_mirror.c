@@ -25,6 +25,10 @@
  *   WCP_MIRROR_KEY     where the receiver's key is kept (default /storage/data/wcp/mirror-key.pem)
  *   WCP_MIRROR_PLAYER  the player (default /tmp/vp-player if there is one, else /svp/wcp/bin/vp-player)
  *   WCP_MIRROR_DEBUG=1 the library's debug messages
+ *   WCP_MIRROR_VIDEO=1 also an AirPlay video receiver (experimental, off by default): an app's AirPlay button can hand
+ *                      over a video's URL (/play), which vp-player plays as for CarPlay video (the iPhone's proxy, the
+ *                      speed lock), driven by the iPhone's rate, scrub, stop and playback-info requests. For apps such
+ *                      as Plex that offer CarPlay video only while an AirPlay video receiver is in use.
  * Messages go to stderr (wcp-init: mirror.log); the player's to vp-player.log.
  */
 #include <errno.h>
@@ -75,6 +79,17 @@ static void lib_log(void *cls, int level, const char *msg) {
     (void)cls;
     if (level > (debug ? LOGGER_DEBUG : LOGGER_INFO)) return;
     say("%s%s", level <= LOGGER_ERR ? "error: " : level == LOGGER_WARNING ? "warning: " : "", msg);
+}
+
+#define NOTE_WHO "mirror"
+/* A few key lines also go to VP_INFO_FILE (the player's file, default /tmp/vp-info.log, RAM, appended): the player's log on /storage is
+ * capped, and a run's first lines were lost under its TLS lines (car, 15 December 2026). */
+static void note(const char *fmt, ...) {
+    va_list ap; FILE *f; const char *path = getenv("VP_INFO_FILE");
+    if (!(f = fopen(path && *path ? path : "/tmp/vp-info.log", "a"))) return;
+    fprintf(f, "[%s %ld] ", NOTE_WHO, (long)time(NULL));
+    va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
+    fputc('\n', f); fclose(f);
 }
 
 /* ------------------------------------------------------------------ the player
@@ -371,6 +386,129 @@ static void *audio_thread(void *unused) {
     return NULL;
 }
 
+/* ------------------------------------------------------------------ AirPlay video (URLs), WCP_MIRROR_VIDEO=1
+ * One "vp-player play <url> <start-ms>" at a time, as libwcp-carplay's video receiver runs it: commands on its stdin
+ * ("rate 0|1", "seek <ms>", "quit"), status lines on its stdout ("status prepared= playing= pos= dur=", "ended",
+ * "error ..."), read by a thread of ours, which also reaps it. The iPhone polls /playback-info about once a second; a
+ * finished player (its end, an error, the speed lock) is reported there as duration -1, and UxPlay then ends the video
+ * on the iPhone. */
+static int video_on;
+/* The iPhone ends wireless CarPlay when it hands a video to another AirPlay receiver (car, 15 December 2026) and drops
+ * its connections to us with it. Once CarPlay is up again it comes back, hands the video over again and so ends
+ * CarPlay again, every 15-20 s (car, same day). So when it leaves while the player runs, the video is "detached": the
+ * player goes on alone, fetching through the proxy of the new CarPlay session (vp-player waits for it), and the iPhone
+ * is refused (401 at its SETUP) until the player ends, so CarPlay stays up. It ends at the video's end, on a long
+ * press on the picture (vp-player), with the speed lock, or on an error. WCP_MIRROR_VIDEO_GRACE (seconds, default
+ * 45): how long a player that has not shown anything yet is kept for a detached video. */
+static long video_grace_ms = 45000;
+static struct {
+    pthread_mutex_t lock;
+    pid_t pid; int cmd;
+    int prepared, playing, finished;   /* finished: the last player ended and the iPhone is still to be told */
+    long pos_ms, dur_ms;
+    char url[2048];                    /* what the player plays */
+    long lost_at;                      /* ms (monotonic) the iPhone left while the player ran, or 0 */
+    int detached;                      /* the iPhone left while it ran: it plays alone; the iPhone is refused */
+    int started;                       /* the player has shown the video once (it is "not prepared" again while it
+                                        * starts itself again for a seek on the screen) */
+} vid = { PTHREAD_MUTEX_INITIALIZER, 0, -1, 0, 0, 0, 0, 0, "", 0, 0, 0 };
+
+static long now_ms(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
+}
+
+static void *vid_reader(void *arg) {
+    int fd = (int)(intptr_t)arg; pid_t pid; char buf[512]; FILE *f = fdopen(fd, "r"); int st = 0;
+    pthread_mutex_lock(&vid.lock); pid = vid.pid; pthread_mutex_unlock(&vid.lock);
+    while (f && fgets(buf, sizeof buf, f)) {
+        int prep = 0, play = 0; long pos = 0, dur = 0;
+        buf[strcspn(buf, "\n")] = 0;
+        if (sscanf(buf, "status prepared=%d playing=%d pos=%ld dur=%ld", &prep, &play, &pos, &dur) == 4) {
+            pthread_mutex_lock(&vid.lock);
+            if (vid.pid == pid) { vid.prepared = prep; vid.playing = play; vid.pos_ms = pos; vid.dur_ms = dur; if (prep) vid.started = 1; }
+            pthread_mutex_unlock(&vid.lock);
+            continue;
+        }
+        say("video player %d: %s", (int)pid, buf);
+    }
+    if (f) fclose(f); else close(fd);
+    waitpid(pid, &st, 0);
+    say("video player %d ended (%s %d)", (int)pid, WIFSIGNALED(st) ? "signal" : "status",
+        WIFSIGNALED(st) ? WTERMSIG(st) : WEXITSTATUS(st));
+    pthread_mutex_lock(&vid.lock);
+    if (vid.pid == pid) {
+        vid.pid = 0; vid.prepared = 0; vid.finished = 1;
+        if (vid.detached) { vid.detached = 0; vid.lost_at = 0; vid.finished = 0; say("video: the detached video ended; the iPhone may connect again"); }
+        if (vid.cmd >= 0) { close(vid.cmd); vid.cmd = -1; }
+    }
+    pthread_mutex_unlock(&vid.lock);
+    return NULL;
+}
+
+static void vid_tell(const char *line) {
+    pthread_mutex_lock(&vid.lock);
+    if (vid.cmd >= 0 && write(vid.cmd, line, strlen(line)) < 0) {}
+    pthread_mutex_unlock(&vid.lock);
+}
+
+/* Stops the player (it puts CarPlay's surfaces back); the reader thread reaps it. */
+static void vid_stop(const char *why) {
+    pid_t pid; int fd, i;
+    pthread_mutex_lock(&vid.lock);
+    pid = vid.pid; fd = vid.cmd; vid.pid = 0; vid.cmd = -1; vid.prepared = 0; vid.finished = 0; vid.lost_at = 0; vid.detached = 0;
+    vid.url[0] = 0;
+    pthread_mutex_unlock(&vid.lock);
+    if (pid <= 0) return;
+    say("video player %d: stopping (%s)", (int)pid, why);
+    if (fd >= 0) { if (write(fd, "quit\n", 5) < 0) {} close(fd); }
+    for (i = 0; i < 30 && kill(pid, 0) == 0; i++) usleep(100000);
+    if (kill(pid, 0) == 0) { say("video player %d: did not stop; killed", (int)pid); kill(pid, SIGKILL); }
+}
+
+static void vid_start(const char *url, long start_ms) {
+    const char *bin = player_bin(); char start[24], *argv[5]; char **env; int in[2], out[2], log, n, k, r;
+    posix_spawn_file_actions_t fa; pid_t pid; pthread_t t;
+    vid_stop("new video");
+    if (pipe(in)) return;
+    if (pipe(out)) { close(in[0]); close(in[1]); return; }
+    snprintf(start, sizeof start, "%ld", start_ms);
+    argv[0] = (char *)bin; argv[1] = "play"; argv[2] = (char *)url; argv[3] = start; argv[4] = NULL;
+    for (n = 0; environ[n]; n++) {}
+    env = calloc((size_t)n + 1, sizeof *env);
+    for (n = k = 0; env && environ[n]; n++)
+        if (strncmp(environ[n], "LD_PRELOAD=", 11) && strncmp(environ[n], "WCP_", 4)) env[k++] = environ[n];
+    log = open("/storage/data/wcp/vp-player.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (log < 0) log = open("/tmp/vp-player.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (access("/tmp/run/wcp/video-proxy", R_OK))
+        say("video: no proxy from the iPhone yet (/tmp/run/wcp/video-proxy): the video cannot be fetched");
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, in[0], 0);
+    posix_spawn_file_actions_adddup2(&fa, out[1], 1);
+    if (log >= 0) posix_spawn_file_actions_adddup2(&fa, log, 2);
+    posix_spawn_file_actions_addclose(&fa, in[1]);
+    posix_spawn_file_actions_addclose(&fa, out[0]);
+    r = posix_spawn(&pid, bin, &fa, NULL, argv, env ? env : environ);
+    posix_spawn_file_actions_destroy(&fa);
+    if (log >= 0) close(log);
+    free(env);
+    close(in[0]); close(out[1]);
+    if (r) {
+        say("video: %s could not be started: %s", bin, strerror(r));
+        close(in[1]); close(out[0]);
+        pthread_mutex_lock(&vid.lock); vid.finished = 1; pthread_mutex_unlock(&vid.lock);
+        return;
+    }
+    fcntl(in[1], F_SETFD, FD_CLOEXEC); fcntl(out[0], F_SETFD, FD_CLOEXEC);
+    pthread_mutex_lock(&vid.lock);
+    vid.pid = pid; vid.cmd = in[1]; vid.prepared = 0; vid.playing = 1; vid.finished = 0;
+    vid.pos_ms = start_ms; vid.dur_ms = 0; vid.lost_at = 0; vid.detached = 0; vid.started = 0;
+    snprintf(vid.url, sizeof vid.url, "%s", url);
+    pthread_mutex_unlock(&vid.lock);
+    say("video player %d started (start %ld ms)", (int)pid, start_ms);
+    if (pthread_create(&t, NULL, vid_reader, (void *)(intptr_t)out[0])) close(out[0]); else pthread_detach(t);
+}
+
 /* ------------------------------------------------------------------ UxPlay's callbacks */
 static int open_connections;
 static volatile int reset_httpd, missed_feedback;
@@ -421,6 +559,8 @@ static void video_reset(void *cls, reset_type_t type) {
     (void)cls;
     say("mirroring ended (reset type %d)", (int)type);
     stop_session("mirroring ended");
+    /* The AirPlay video (URL) session ends too, except when the iPhone only moves from mirroring to a video. */
+    if (type == RESET_TYPE_NOHOLD || type == RESET_TYPE_HLS_SHUTDOWN || type == RESET_TYPE_HLS_EOS) vid_stop("video ended");
 }
 static void conn_init(void *cls) {
     (void)cls;
@@ -435,7 +575,16 @@ static void conn_destroy(void *cls) {
     if (open_connections > 0) open_connections--;
     if (!open_connections) { player_stop("iPhone gone"); pl.blocked = 0; pl.kick = 0; pl.sps_len = 0; }
     pthread_mutex_unlock(&pl.lock);
-    if (!open_connections) audio_end();
+    if (!open_connections) {
+        audio_end();
+        pthread_mutex_lock(&vid.lock);   /* the video plays on for a while: see video_grace_ms */
+        if (vid.pid && !vid.detached) {
+            vid.lost_at = now_ms(); vid.detached = 1;
+            say("video: the iPhone left (CarPlay restarting); the video plays on alone and the iPhone is refused until "
+                "it ends (long press on the picture to stop)");
+        }
+        pthread_mutex_unlock(&vid.lock);
+    }
     say("connections: %d", open_connections);
 }
 static void conn_reset(void *cls, int reason) {
@@ -450,6 +599,12 @@ static void report_client_request(void *cls, char *deviceid, char *model, char *
     say("connection request from %s (%s)", name ? name : "?", model ? model : "?");
     (void)deviceid;
     *admit = true;
+    pthread_mutex_lock(&vid.lock);
+    if (vid.pid && vid.detached) {   /* a detached video plays: coming back would end CarPlay again */
+        *admit = false;
+        say("video: refused: a detached video is playing (%ld s since the iPhone left)", (now_ms() - vid.lost_at) / 1000);
+    }
+    pthread_mutex_unlock(&vid.lock);
 }
 static void video_pause(void *cls) { (void)cls; say("iPhone paused the stream (screen off?)"); }
 static void video_resume(void *cls) { (void)cls; say("iPhone resumed the stream"); }
@@ -495,12 +650,98 @@ static void register_client(void *cls, const char *id, const char *pk, const cha
 static bool check_register(void *cls, const char *pk) { (void)cls; (void)pk; return true; }
 static const char *passwd(void *cls, int *len) { (void)cls; *len = 0; return NULL; }   /* no PIN or password */
 static void export_dacp(void *cls, const char *a, const char *b) { (void)cls; (void)a; (void)b; }
-static void on_video_play(void *cls, const char *l, const float s) { (void)cls; (void)l; (void)s; }
-static void on_video_scrub(void *cls, const float p) { (void)cls; (void)p; }
-static void on_video_rate(void *cls, const float r) { (void)cls; (void)r; }
-static void on_video_stop(void *cls) { (void)cls; }
-static void on_video_acquire_playback_info(void *cls, playback_info_t *p) { (void)cls; (void)p; }
-static float on_video_playlist_remove(void *cls) { (void)cls; return 0.0f; }
+/* AirPlay video (WCP_MIRROR_VIDEO=1). UxPlay calls on_video_play for an http(s) Content-Location (its other form,
+ * YouTube's mlhls:// playlists served by the iPhone, is not handled here). Positions are in seconds. */
+static void on_video_play(void *cls, const char *l, const float s) {
+    (void)cls;
+    /* Without the query: apps put access tokens there (Plex's X-Plex-Token). */
+    say("video: play %.*s%s from %.1f s", l ? (int)strcspn(l, "?") : 6, l ? l : "(none)", l && strchr(l, '?') ? "?..." : "", s);
+    if (!l || !*l) return;
+    if (strchr(l, '?')) {   /* the link's parameters, any token's value left out, for what the app asks its server for */
+        const char *q = strchr(l, '?') + 1; char out[1500] = "";
+        while (*q && strlen(out) < sizeof out - 120) {
+            size_t n = strcspn(q, "&"), k = strcspn(q, "=");
+            if (k > n) k = n;
+            if (strcasestr(q, "token") && (size_t)(strcasestr(q, "token") - q) < k)
+                snprintf(out + strlen(out), sizeof out - strlen(out), "%s%.*s=(left out)", out[0] ? " " : "", (int)k, q);
+            else snprintf(out + strlen(out), sizeof out - strlen(out), "%s%.*s", out[0] ? " " : "", (int)(n > 100 ? 100 : n), q);
+            q += n; if (*q == '&') q++;
+        }
+        say("video: link parameters: %s", out);
+        {   /* all of them, one per line, in the info file (the log line is cut at 600 characters) */
+            const char *r = strchr(l, '?') + 1;
+            note("video link: %.*s", (int)strcspn(l, "?"), l);
+            while (*r) {
+                size_t n = strcspn(r, "&"), k = strcspn(r, "=");
+                if (k > n) k = n;
+                if (strcasestr(r, "token") && (size_t)(strcasestr(r, "token") - r) < k) note("  %.*s=(left out)", (int)k, r);
+                else note("  %.*s", (int)(n > 300 ? 300 : n), r);
+                r += n; if (*r == '&') r++;
+            }
+        }
+    }
+    stop_session("video instead of mirroring");
+    {   /* The same video again (the iPhone back after CarPlay restarted): carry on, moving only if it is far off. */
+        long want = s > 0 ? (long)(s * 1000.0f) : 0, have; int same;
+        int prepared, detached; pid_t running;
+        pthread_mutex_lock(&vid.lock);
+        same = vid.pid && !strcmp(vid.url, l); have = vid.pos_ms; prepared = vid.prepared; detached = vid.detached;
+        running = vid.pid;
+        pthread_mutex_unlock(&vid.lock);
+        if (detached && running) { say("video: ignored: a detached video is playing"); return; }
+        if (same) {
+            say("video: already playing it (at %.1f s); carrying on", have / 1000.0);
+            if (prepared && labs(want - have) > 10000) {
+                char line[40]; snprintf(line, sizeof line, "seek %ld\n", want); vid_tell(line);
+                say("video: seek to %.1f s, where the iPhone is", want / 1000.0);
+            }
+            vid_tell("rate 1\n");
+            return;
+        }
+    }
+    vid_start(l, s > 0 ? (long)(s * 1000.0f) : 0);
+}
+static void on_video_scrub(void *cls, const float p) {
+    char line[40];
+    (void)cls;
+    say("video: seek %.1f s", p);
+    snprintf(line, sizeof line, "seek %ld\n", p > 0 ? (long)(p * 1000.0f) : 0L);
+    vid_tell(line);
+    pthread_mutex_lock(&vid.lock); vid.pos_ms = p > 0 ? (long)(p * 1000.0f) : 0; pthread_mutex_unlock(&vid.lock);
+}
+static void on_video_rate(void *cls, const float r) {
+    (void)cls;
+    say("video: rate %.2f", r);
+    vid_tell(r > 0 ? "rate 1\n" : "rate 0\n");
+    pthread_mutex_lock(&vid.lock); vid.playing = r > 0; pthread_mutex_unlock(&vid.lock);
+}
+static void on_video_stop(void *cls) { (void)cls; say("video: stop"); vid_stop("iPhone stopped it"); }
+static void on_video_acquire_playback_info(void *cls, playback_info_t *p) {
+    (void)cls;
+    pthread_mutex_lock(&vid.lock);
+    p->rate = vid.pid && vid.playing ? 1.0f : 0.0f;
+    p->ready_to_play = p->playback_likely_to_keep_up = vid.prepared != 0;
+    p->playback_buffer_empty = !vid.prepared; p->playback_buffer_full = vid.prepared != 0;
+    if (!vid.pid && vid.finished) {           /* ended: UxPlay ends the video on the iPhone */
+        vid.finished = 0;
+        p->position = p->duration = -1.0;
+        say("video: finished; the iPhone is told");
+    } else if (!vid.pid || !vid.prepared) {   /* not yet known */
+        p->position = -1.0; p->duration = 0.0;
+    } else {
+        p->duration = vid.dur_ms / 1000.0; p->position = vid.pos_ms / 1000.0;
+        p->seek_start = 0.0; p->seek_duration = p->duration;
+    }
+    pthread_mutex_unlock(&vid.lock);
+}
+static float on_video_playlist_remove(void *cls) {
+    float pos;
+    (void)cls;
+    pthread_mutex_lock(&vid.lock); pos = vid.pos_ms / 1000.0f; pthread_mutex_unlock(&vid.lock);
+    say("video: playlist removed at %.1f s", pos);
+    vid_tell("rate 0\n");
+    return pos;
+}
 static void get_custom_profile(void *cls, const char **p) { (void)cls; *p = NULL; }
 
 /* ------------------------------------------------------------------ start-up */
@@ -553,8 +794,11 @@ int main(void) {
     ntp_global_init();
     dnssd = dnssd_init(name, (int)strlen(name), (const char *)hw, 6, 0, &err);
     if (err || !dnssd) { say("Bonjour (libdns_sd.so) not available: error %d", err); return 1; }
-    dnssd_set_airplay_features(dnssd, 0, 0);    /* no AirPlay video (URLs): CarPlay's receiver does that */
-    dnssd_set_airplay_features(dnssd, 4, 0);    /* no HLS */
+    /* AirPlay video (URLs) and HLS: only with WCP_MIRROR_VIDEO=1; otherwise CarPlay's own receiver does video. */
+    video_on = (e = getenv("WCP_MIRROR_VIDEO")) && !strcmp(e, "1");
+    if ((e = getenv("WCP_MIRROR_VIDEO_GRACE")) && *e) video_grace_ms = atol(e) * 1000L;
+    dnssd_set_airplay_features(dnssd, 0, video_on);
+    dnssd_set_airplay_features(dnssd, 4, video_on);
     dnssd_set_airplay_features(dnssd, 27, 0);   /* AirPlay 2 pairing, as UxPlay's default */
     dnssd_set_airplay_features(dnssd, 42, 0);   /* no H.265: the radio has no decoder for it */
 
@@ -583,6 +827,7 @@ int main(void) {
     raop_set_plist(raop, "height", h);
     raop_set_plist(raop, "refreshRate", 60);
     raop_set_plist(raop, "maxFPS", fps);
+    if (video_on) { raop_set_plist(raop, "hls", 1); say("AirPlay video (URLs) offered (WCP_MIRROR_VIDEO=1)"); }
     /* Every port chosen by the system: 7000, AirPlay's usual, may be carplayservice's. They are in the adverts. */
     raop_set_tcp_ports(raop, tcp);
     raop_set_udp_ports(raop, udp);
@@ -615,6 +860,13 @@ int main(void) {
         }
         if (pl.kick) { pl.kick = 0; kick = 1; }
         pthread_mutex_unlock(&pl.lock);
+        {   /* a video kept for the iPhone: given up after video_grace_ms */
+            int over;
+            pthread_mutex_lock(&vid.lock);
+            over = vid.pid && vid.detached && !vid.started && now_ms() - vid.lost_at > video_grace_ms;
+            pthread_mutex_unlock(&vid.lock);
+            if (over) vid_stop("the detached video never started");
+        }
         if (kick) { say("disconnecting the iPhone"); raop_remove_known_connections(raop); }
         /* The iPhone asks for feedback every 2 s while connected; 15 s without it: gone. */
         if (++ticks % 5 == 0) {
@@ -635,6 +887,7 @@ int main(void) {
     }
     say("stopping");
     stop_session("receiver stopping");
+    vid_stop("receiver stopping");
     raop_stop_httpd(raop);
     dnssd_unregister_raop(dnssd);
     dnssd_unregister_airplay(dnssd);

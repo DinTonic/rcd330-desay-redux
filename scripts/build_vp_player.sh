@@ -36,7 +36,7 @@ echo "vp-player: speed lock ${VP_SPEED_LOCK:-1}"
 EXTRA=()
 [ -f /p/private/src/vp_extra.c ] && { EXTRA=(-DVP_EXTRA='"/p/private/src/vp_extra.c"'); echo "vp-player: private extras on"; }
 ${T}gcc -O2 -std=gnu99 -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE -DVP_SPEED_LOCK=${VP_SPEED_LOCK:-1} ${EXTRA[@]+"${EXTRA[@]}"} -I$M/include -o "$OUT" \
-    /p/src/video-player/vp_player.c $CACHE/libmbedtls.a $CACHE/libmbedx509.a $CACHE/libmbedcrypto.a -ldl -lpthread -lrt
+    /p/src/video-player/vp_player.c $CACHE/libmbedtls.a $CACHE/libmbedx509.a $CACHE/libmbedcrypto.a -ldl -lpthread -lrt -lm
 ${T}strip "$OUT"
 # The radio has glibc 2.15 (rootfs/lib/libc-2.15.so); anything newer would not load.
 n=$(${T}objdump -T "$OUT" | grep -cE "GLIBC_2\.(1[6-9]|[2-9][0-9])" || true)
