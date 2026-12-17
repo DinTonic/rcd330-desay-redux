@@ -17,4 +17,5 @@ if [ -z "${WCP_VERSION:-}" ]; then
 fi
 export WCP_VERSION
 in_tools()  { docker run --rm -e WCP_VERSION -v "$ROOT":/p:ro -v "$ROOT/out":/out -v "$WORK_VOLUME":/w -v "$(dirname "$FIRMWARE")":/fw:ro rcd330-wcp-tools "$@"; }
-in_kernel() { docker run --rm --platform linux/amd64 -v "$ROOT":/p:ro -v "$WORK_VOLUME":/w rcd330-wcp-kernel "$@"; }
+# VP_SPEED_LOCK=0 builds vp-player without its speed lock (src/video-player/vp_player.c, "speed lock").
+in_kernel() { docker run --rm --platform linux/amd64 -e VP_SPEED_LOCK -v "$ROOT":/p:ro -v "$WORK_VOLUME":/w rcd330-wcp-kernel "$@"; }
