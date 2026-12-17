@@ -45,4 +45,10 @@ if [ -e "$D/debug.flag.ours" ]; then
     shift "$n"
     exec >>"$D/carplayservice.log" 2>&1
 fi
-WCP_ENABLED=1 WCP_MAX_FPS="${WCP_MAX_FPS:-}" LD_PRELOAD="$W/libwcp-carplay.so${LD_PRELOAD:+:$LD_PRELOAD}" exec "$S" "$@"
+# Video from the iPhone (docs/carplay-video.md): WCP_VIDEO_PROBE in wcp.conf, off by default (play is experimental and
+# nothing checks that the car is parked). An optional $W/hooks/video-probe (a local build's addition) may change vp.
+vp=${WCP_VIDEO_PROBE:-}
+[ -f "$W/hooks/video-probe" ] && . "$W/hooks/video-probe"
+# WCP_VIDEO_RECORD=1 in wcp.conf: play mode also records every message to /storage/data/wcp/video-probe (session keys
+# included, so keep it private and turn it off after).
+WCP_ENABLED=1 WCP_VIDEO_PROBE="$vp" WCP_VIDEO_RECORD="${WCP_VIDEO_RECORD:-}" WCP_MAX_FPS="${WCP_MAX_FPS:-}" LD_PRELOAD="$W/libwcp-carplay.so${LD_PRELOAD:+:$LD_PRELOAD}" exec "$S" "$@"

@@ -19,14 +19,15 @@ rm -rf $U/hostapd; mkdir -p $U/hostapd; tar -xzf /w/dl/hostapd.tar.gz -C $U/host
 cp /p/config/hostapd.build.config $U/hostapd/hostapd/.config
 make -C $U/hostapd/hostapd -j"$(nproc)" LDFLAGS=-static hostapd >$U/hostapd.log 2>&1 || { tail -30 $U/hostapd.log; exit 1; }
 strip -o $S/bin/hostapd $U/hostapd/hostapd/hostapd
-# SSH server (dropbear and dropbearkey in one program), static. config/dropbear-authkeys-dir.patch makes it
+# SSH server and client in one static program: dropbear, dropbearkey, dbclient and dropbearconvert
+# (the radio's own dbclient is Dropbear 0.51, too old for a current OpenSSH). config/dropbear-authkeys-dir.patch makes it
 # read authorized_keys from /storage/data/wcp/ssh, as root's home is on the radio's read-only system partition.
 rm -rf $U/dropbear; mkdir -p $U/dropbear; tar -xjf /w/dl/dropbear.tar.bz2 -C $U/dropbear --strip-components=1
 patch -d $U/dropbear -p1 < /p/config/dropbear-authkeys-dir.patch >/dev/null
 ( cd $U/dropbear && ./configure --enable-static --disable-zlib --disable-pam --disable-lastlog --disable-utmp \
     --disable-utmpx --disable-wtmp --disable-wtmpx --disable-pututline --disable-pututxline \
     CFLAGS="-Os -DWCP_AUTHKEYS_DIR='\"/storage/data/wcp/ssh\"'" >$U/dropbear.log 2>&1 &&
-  make -j"$(nproc)" PROGRAMS="dropbear dropbearkey" MULTI=1 STATIC=1 >>$U/dropbear.log 2>&1 ) ||
+  make -j"$(nproc)" PROGRAMS="dropbear dropbearkey dbclient dropbearconvert" MULTI=1 STATIC=1 >>$U/dropbear.log 2>&1 ) ||
   { tail -30 $U/dropbear.log; exit 1; }
 strip -o $S/bin/dropbearmulti $U/dropbear/dropbearmulti
 cp /w/dl/rtl8821c_fw.bin /w/dl/rtl8821c_config.bin $S/firmware/

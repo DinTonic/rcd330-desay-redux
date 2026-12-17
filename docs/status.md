@@ -18,6 +18,7 @@ on the real radio, not yet proven over months of driving.
 | Dongle plugged in, or unplugged and re-plugged, while running | In the car |
 | Car off and on again (standby), and a second session in one drive | In the car; car test pending |
 | SSH | In the car |
+| Parked video from the iPhone (AirPlay to the car) ([carplay-video.md](carplay-video.md)) | In the car from Safari, loaded over SSH; in the image but off (`WCP_VIDEO_PROBE=play`): no parked check |
 
 ## SW0317
 

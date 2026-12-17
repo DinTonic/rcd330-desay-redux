@@ -717,3 +717,6 @@ __attribute__((constructor)) static void init(void) {
     if (!pthread_create(&t, NULL, server, NULL)) pthread_detach(t);
     if (!pthread_create(&t, NULL, theme_thread, NULL)) pthread_detach(t);
 }
+
+/* The CarPlay video probe (off unless WCP_VIDEO_PROBE is set); one translation unit, so the build scripts are unchanged. */
+#include "video_probe.c"

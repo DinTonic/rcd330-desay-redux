@@ -52,6 +52,21 @@ def elf(d):
 for name in ("wcpd", "hostapd", "rtk-btfw", "wcp-eject", "dropbearmulti"):
     e = elf(n["./wcp/bin/" + name][1])
     check(name + " is a static ARM program", bool(e) and e[0] == 40 and 3 not in e[1] and 2 not in e[1], e)
+# The SSH client and the video player (docs/carplay-video.md).
+db = n["./wcp/bin/dropbearmulti"][1]
+check("dropbearmulti has the SSH client and key converter", b"dbclient" in db and b"dropbearconvert" in db)
+vp = n["./wcp/bin/vp-player"][1]; e = elf(vp)
+check("vp-player is a dynamic ARM program", bool(e) and e[0] == 40 and 3 in e[1], e)
+vers = sorted({tuple(map(int, v.decode().split("."))) for v in re.findall(rb"GLIBC_([0-9.]+)\0", vp)})
+check("vp-player needs no newer glibc than the radio", bool(vers) and vers[-1] <= (2, 15), vers)
+# AirPlay screen mirroring (docs/mirroring.md).
+wm = n["./wcp/bin/wcp-mirror"][1]; e = elf(wm)
+check("wcp-mirror is a dynamic ARM program", bool(e) and e[0] == 40 and 3 in e[1], e)
+vers = sorted({tuple(map(int, v.decode().split("."))) for v in re.findall(rb"GLIBC_([0-9.]+)\0", wm)})
+check("wcp-mirror needs no newer glibc than the radio", bool(vers) and vers[-1] <= (2, 15), vers)
+check("vp-player has the mirror mode", b"vp-player mirror <fd>" in vp)
+check("CA bundle for vp-player", n.get("./wcp/ca.pem", (None, b""))[1].count(b"-----BEGIN CERTIFICATE-----") > 50)
+check("libwcp-carplay.so has the proxy mode", b"video probe proxy" in n["./wcp/libwcp-carplay.so"][1])
 # The radio program loads libwcp-radio.so in place of libGeneralCtrls-kanzi.so (docs/radio-stations.md): without that need the
 # radio app would start without its UI library.
 check("libwcp-radio.so loads libGeneralCtrls-kanzi.so", b"libGeneralCtrls-kanzi.so\0" in n["./wcp/libwcp-radio.so"][1])
@@ -69,5 +84,8 @@ for libname in ("libwcp-carplay.so", "libwcp-appconnect.so", "libwcp-radio.so", 
 for f in ("wcp.conf", "wcp-init", "wcp-hotplug", "firmware/rtl8821c_fw.bin", "firmware/rtl8821c_config.bin",
           "res/wcp-list-N.png", "res/wcp-list-P.png", "res/wcp-del-N.png", "res/wcp-del-P.png"):
     check("present: " + f, "./wcp/" + f in n)
+# A local build's own checks (private/, git-ignored; not part of this repository), with the same check() and n.
+if os.path.isfile("/p/private/tests/test_private.py"):
+    exec(open("/p/private/tests/test_private.py").read())
 print("RESULT", "PASS" if not fails else "FAIL")
 sys.exit(bool(fails))

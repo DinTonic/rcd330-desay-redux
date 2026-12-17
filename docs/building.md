@@ -33,8 +33,8 @@ reuse what earlier builds left in the Docker volume `rcd330-wcp-work`, so the ke
 3. Builds the TI 3.14.57 kernel tree with the Linaro GCC 4.7 the radio was built with
    (`kernel/patches`, `kernel/configs`), then `cfg80211`, `btusb`, `rfcomm` and the RTL8821CU driver.
 4. Fails unless every module import matches the radio's CRCs and version string (`tools/check-imports.py`).
-5. Builds `wcpd`, `hostapd`, `dropbear`, `rtk-btfw`, `wcp-eject` and the three preload libraries, and runs the
-   `wcpd` unit tests on ARM.
+5. Builds `wcpd`, `hostapd`, `dropbear` (server, client and key tools), `rtk-btfw`, `wcp-eject`, `vp-player` (with
+   mbedTLS) and the preload libraries, and runs the `wcpd` unit tests on ARM.
 6. Adds the payload to `svp.bin`, rebuilds the update image (`tools/desay_repack.py`) and checks that nothing else
    changed (`tests/test_package.py`).
 

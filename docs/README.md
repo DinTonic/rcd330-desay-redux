@@ -22,3 +22,4 @@ Guides for wireless CarPlay on the Volkswagen RCD 330 (Desay `6RD 035 187B`, fir
 | [how-it-works.md](how-it-works.md) | How a session is set up, the parts, start-up and safety, what needed fixing on this radio |
 | [building.md](building.md) | Building the image, quick builds, what the build does, tests |
 | [testing.md](testing.md) | The Docker emulator, the QEMU machine and the dongle VM |
+| [carplay-video.md](carplay-video.md) | Experimental: parked video from the iPhone (AirPlay to the car), how it works, trying it over SSH, limits |
