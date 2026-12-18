@@ -2,9 +2,15 @@
  * libwcp-carplay.so - LD_PRELOAD helper for the stock SW0317 carplayservice.
  *
  * It connects the stock AirPlay receiver to wcpd without replacing Apple's or Desay's
- * libraries. Control socket: /tmp/run/wcp/carplay.sock, one line per request.
- *   ping | info | start | stop | mfi-cert | mfi-sign <40 hex chars>
- * Events sent to the connected client: "event iap 0|1".
+ * libraries. Control socket: /tmp/run/wcp/carplay.sock, one line per request (the contract is the "carplay.sock"
+ * section of src/wcp/fixtures/README.md).
+ *   ping | info | start | stop [<gen>] | mfi-cert | mfi-sign <40 hex chars>
+ * "start" answers "ok <gen>": the number of the wireless session now ours. "stop <gen>" stops that session only, so a
+ * late stop cannot end a newer one; a plain "stop" stops whatever wireless session runs.
+ * Events sent to the connected client: "event iap 0|1 <gen>" (the Wi-Fi iAP session of session <gen> is down / up) and
+ * "event power 0|1" (standby / on). A client that connects gets "event power N" at once when the state is known, then
+ * "event iap 1 <gen>" while the Wi-Fi iAP session is up. A wireless session never outlives its client: when wcpd
+ * goes, or AirPlay ends with no wcpd connected, the preload stops the session itself.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -21,6 +27,12 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+/* One file for the build scripts; tests/c builds each of these alone. */
+#include "rt_audio.c"
+#include "sysload.c"
+#include "screen_stream.c"
+#include "card_conf.c"
+#include "prompt_audio.c"
 
 #define RUN_DIR "/tmp/run/wcp"
 #define SOCK_PATH RUN_DIR "/carplay.sock"
@@ -32,16 +44,31 @@
                                    * (SW0317; 0x8f4 in SW0318: four new fields after +0x718) */
 
 typedef void (*iap_cb_t)(int);
+/* client_fd, iap_live, iap_gen, power_on and the advertised details. Every line to the client is sent under it, so the
+ * events reach wcpd in the order they happened. */
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int client_fd = -1;
+static int iap_live; /* the stock Wi-Fi iAP session is up: StartWifiCarplayIap(1) came, (0) not yet */
+static unsigned iap_gen; /* session_gen when iap_live was set: the session that AirPlay belongs to */
+static int power_on = -1; /* the radio's power from OnPowerStateChanged: 1 on, 0 standby, -1 not seen yet */
 static char adv_name[128], adv_deviceid[64], adv_pk[160], adv_srcvers[40], adv_features[64];
 static unsigned adv_port;
 static volatile int wcp_owned; /* set while the session attach flag is ours, not a wired iPhone's */
+/* wcp_owned and the AirPlay config change together under session_lock, so the hooks that put the wireless config in
+ * place (server created, advertising) never see one without the other. control_lock keeps starts and stops one at a
+ * time and is held across the stock calls; session_lock never is, since those calls create the AirPlay server, whose
+ * hooks take it. Order: control_lock, then session_lock; lock is never held with either. */
+static pthread_mutex_t session_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t control_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Counts starts, so a late stop meant for an ended session leaves a new one alone. It is the session's number on
+ * carplay.sock ("ok <gen>", "stop <gen>", "event iap N <gen>"); 0 names no session. Written only with control_lock and
+ * session_lock both held, so either lock is enough to read it. */
+static unsigned session_gen;
 
 static FILE *log_file;
 /* Messages go to the service's own output, as before, and to carplay.log with seconds since boot. */
 static void wlog(const char *fmt, ...) {
-    char m[300]; va_list ap; struct timespec t;
+    char m[600]; va_list ap; struct timespec t;
     va_start(ap, fmt); vsnprintf(m, sizeof m, fmt, ap); va_end(ap);
     fprintf(stderr, "[wcp-carplay] %s\n", m);
     if (log_file) {
@@ -56,6 +83,8 @@ static void open_log(void) {
     if (!log_file) { close(fd); return; }
     setvbuf(log_file, NULL, _IOLBF, 0);
 }
+/* The prompt stream's buffer and counts (prompt_audio.c); its hooks need wcp_owned and wlog above. */
+#include "prompt_hooks.c"
 
 static void send_line(int fd, const char *s) {
     size_t n = strlen(s);
@@ -65,12 +94,28 @@ static void send_line(int fd, const char *s) {
         s += w; n -= (size_t)w;
     }
 }
+static void *orphan_stop(void *arg);
 static void event_iap(int on) {
-    char b[32]; snprintf(b, sizeof b, "event iap %d\n", on ? 1 : 0);
-    wlog("Wi-Fi iAP %s by the AirPlay server", on ? "requested" : "released");
+    char b[48]; int orphan; unsigned gen;
+    /* The session this AirPlay belongs to, read first: session_lock is never held with lock. A late callback from a
+     * session already stopped then carries that session's number, which wcpd no longer credits. */
+    pthread_mutex_lock(&session_lock); gen = session_gen; pthread_mutex_unlock(&session_lock);
+    snprintf(b, sizeof b, "event iap %d %u\n", on ? 1 : 0, gen);
+    wlog("Wi-Fi iAP %s by the AirPlay server (session %u)", on ? "requested" : "released", gen);
     pthread_mutex_lock(&lock);
+    iap_live = on ? 1 : 0;
+    if (on) iap_gen = gen;
+    orphan = !on && client_fd < 0;
     if (client_fd >= 0) send_line(client_fd, b);
     pthread_mutex_unlock(&lock);
+    if (orphan && wcp_owned) {
+        /* AirPlay ended and no wcpd is there to send stop (it died, or the dongle was pulled): without this the
+         * session stayed ours, and wired CarPlay failed until the next boot. On a thread of its own, as wcpd's stop
+         * arrives on the control thread: this callback comes from inside the AirPlay server that the stop ends. */
+        pthread_t t;
+        if (pthread_create(&t, NULL, orphan_stop, (void *)(uintptr_t)gen)) wlog("AirPlay ended with no wcpd connected; stop thread failed");
+        else pthread_detach(t);
+    }
 }
 static void *sym(const char *n) { return dlsym(RTLD_DEFAULT, n); }
 static void *instance(void) {
@@ -168,7 +213,9 @@ int DNSServiceRegister(void *sd, uint32_t flags, uint32_t iface, const char *nam
     }
     if (type && strstr(type, "_airplay._tcp")) {
         uint16_t n = txt_len; void *copy = txt_with_pk(txt, txt_len, &n); int r;
+        pthread_mutex_lock(&session_lock);
         if (wcp_owned) wireless_config(1, "advertising");
+        pthread_mutex_unlock(&session_lock);
         wlog("TXT %s pk", copy ? "extended with" : "left without added");
         r = real ? real(sd, flags, iface, name, type, domain, host, port, n, copy ? copy : txt, cb, ctx) : -1;
         free(copy);
@@ -182,32 +229,41 @@ int DNSServiceRegister(void *sd, uint32_t flags, uint32_t iface, const char *nam
  * connectionservice answers these three calls through its "current USB device" iterator, which is
  * invalid when no cable is attached, and crashes. During a wireless session they stay in this process.
  * libconnection.so reaches them through ABS32 vtable relocations, so these definitions take effect.
- * Last mode 0/0 is the state SetInitModeForR12 already handles as "nothing remembered".
+ * Last mode 0/0 is the state SetInitModeForR12 already handles as "nothing remembered". If the stock function cannot
+ * be found, the answers are the same as during a wireless session, rather than a call through a null pointer.
  */
 int _ZN27SVPConnectionService_Client20Get_Carplay_LastModeERhS0_(void *self, unsigned char *screen, unsigned char *audio) {
     static int (*real)(void *, unsigned char *, unsigned char *);
-    if (wcp_owned) { *screen = 0; *audio = 0; return 0; }
     if (!real) real = (int (*)(void *, unsigned char *, unsigned char *))dlsym(RTLD_NEXT, "_ZN27SVPConnectionService_Client20Get_Carplay_LastModeERhS0_");
+    if (wcp_owned || !real) {
+        if (screen) *screen = 0;
+        if (audio) *audio = 0;
+        return 0;
+    }
     return real(self, screen, audio);
 }
 int _ZN27SVPConnectionService_Client20Set_Carplay_LastModeEhh(void *self, unsigned char screen, unsigned char audio) {
     static int (*real)(void *, unsigned char, unsigned char);
     if (wcp_owned) return 0;
     if (!real) real = (int (*)(void *, unsigned char, unsigned char))dlsym(RTLD_NEXT, "_ZN27SVPConnectionService_Client20Set_Carplay_LastModeEhh");
-    return real(self, screen, audio);
+    return real ? real(self, screen, audio) : 0;
 }
 int _ZN27SVPConnectionService_Client17Choose_TechnologyE15CONNECTION_TYPE(void *self, int type) {
     static int (*real)(void *, int);
     if (wcp_owned) return 0;
     if (!real) real = (int (*)(void *, int))dlsym(RTLD_NEXT, "_ZN27SVPConnectionService_Client17Choose_TechnologyE15CONNECTION_TYPE");
-    return real(self, type);
+    return real ? real(self, type) : 0;
 }
 /* The radio's power state, for wcp-init (/tmp/run/wcp/power: "on" or "off"). Turning the car off does not power
  * the radio down: it goes to PS_USER_OFF (4) and keeps the USB port powered, so the dongle's access point and
  * Bluetooth stayed up, the phone stayed attached as the driver walked away, and the battery was used for it (car,
  * 25 November 2026). powerservice tells carplayservice through SVPPowerService_Client::OnPowerStateChanged
  * (libpower.so, bound by symbol); PS_USER_ON is 3. wcp-init then stops the access point, DHCP, wcpd and Bluetooth
- * on "off" and brings them up again on "on", with the dongle left on the port. */
+ * on "off" and brings them up again on "on", with the dongle left on the port.
+ * wcpd also gets the change as "event power 0|1" on carplay.sock. Polling the file once a second let an "event iap 0"
+ * that came within that second be judged with the radio still on, and the phone was paged back onto the dark radio
+ * (review finding H3). On the same stream as the iAP events, under lock, the two arrive in the order they happened.
+ * The file is written first, so a wcpd that reads it on the event finds the same state. */
 #define POWER_PATH RUN_DIR "/power"
 #define PS_USER_ON 3
 #define PS_USER_OFF 4
@@ -215,13 +271,21 @@ void _ZN22SVPPowerService_Client19OnPowerStateChangedEN8SVPPower10PowerStateEhh(
                                                                                  unsigned char b) {
     static void (*real)(void *, int, unsigned char, unsigned char);
     if (state == PS_USER_ON || state == PS_USER_OFF) {
-        const char *v = state == PS_USER_ON ? "on\n" : "off\n";
-        int fd = open(POWER_PATH ".tmp", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        int on = state == PS_USER_ON, done = 0, err, fd;
+        const char *v = on ? "on\n" : "off\n";
+        errno = 0;
+        fd = open(POWER_PATH ".tmp", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (fd >= 0) {
-            if (write(fd, v, strlen(v)) > 0 && rename(POWER_PATH ".tmp", POWER_PATH) == 0)
-                wlog("radio power %s", state == PS_USER_ON ? "on" : "off (standby)");
+            done = write(fd, v, strlen(v)) == (ssize_t)strlen(v) && rename(POWER_PATH ".tmp", POWER_PATH) == 0;
+            err = errno;
             close(fd);
-        }
+        } else err = errno;
+        if (done) wlog("radio power %s", on ? "on" : "off (standby)");
+        else wlog("radio power %s; %s not written: %s", on ? "on" : "off (standby)", POWER_PATH, strerror(err ? err : EIO));
+        pthread_mutex_lock(&lock);
+        power_on = on;
+        if (client_fd >= 0) send_line(client_fd, on ? "event power 1\n" : "event power 0\n");
+        pthread_mutex_unlock(&lock);
     }
     if (!real) real = (void (*)(void *, int, unsigned char, unsigned char))
         dlsym(RTLD_NEXT, "_ZN22SVPPowerService_Client19OnPowerStateChangedEN8SVPPower10PowerStateEhh");
@@ -282,6 +346,9 @@ uint64_t APSAudioSessionGetSupportedFormats(int stream, const void *type) {
 #define SERVER_CONFIG_OFFSET 0xc4 /* AirPlayReceiverServerCreate stores the parsed airplay.conf here */
 static void *config_saved, *config_ours, *config_server;
 static int max_fps; /* WCP_MAX_FPS (src/boot/wcp.conf): 1-60, 0 leaves airplay.conf's displays as they are */
+static int boot_max_fps;      /* max_fps from wcp.conf at the service's start */
+static char boot_buffer[16];  /* WCP_AUDIO_BUFFER_MS from wcp.conf at the service's start */
+static char boot_prompt[16];  /* WCP_PROMPT_BUFFER_MS from wcp.conf at the service's start */
 
 /* The video frame rate. airplay.conf's displays entry carries maxFPS 30, which /info sends to the iPhone; it then
  * encodes at most that many frames a second. The radio decodes CarPlay's H.264 in hardware (libcig5vdec on libdce,
@@ -472,6 +539,120 @@ int APSAudioConverterFillComplexBuffer(void *conv, aps_input_proc proc, void *ct
     return r;
 }
 
+/* Realtime audio (navigation prompts, Siri, calls) over Wi-Fi: a larger jitter buffer and its counts in carplay.log
+ * (rt_audio.c). RTPJitterBufferInit and RTPJitterBufferFree are exported by libAirPlay and called through its PLT, so
+ * the preload reaches them. Every minute the counts that changed are logged with the CPU's load over that minute (the
+ * radio has one core). */
+static long uptime_s(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long)t.tv_sec;
+}
+static void cpu_load(char *out, size_t n) {
+    static unsigned long long prev_busy, prev_total;
+    unsigned long long v[8] = { 0 }, busy, total = 0;
+    FILE *f = fopen("/proc/stat", "r");
+    int i, got;
+    out[0] = 0;
+    if (!f) return;
+    got = fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
+    fclose(f);
+    if (got < 4) return;
+    for (i = 0; i < 8; i++) total += v[i];
+    busy = total - v[3] - v[4]; /* all but idle and iowait */
+    if (prev_total && total > prev_total)
+        snprintf(out, n, "CPU %llu%% busy", 100 * (busy - prev_busy) / (total - prev_total));
+    prev_busy = busy; prev_total = total;
+}
+
+/* CarPlay's video stream, wired or wireless (screen_stream.c), looked at once a second:
+ *  - While it runs, a phone is projecting: PROJECTING_PATH holds "<pid> 1 wired|wireless", else "<pid> 0". wcp-init
+ *    (and desay-aa's launcher) copy no logs to a card then: each copy remounts the card, writes up to a few MB and
+ *    syncs, on a single core that the stream needs (docs/how-it-works.md, "The helpers and the CPU").
+ *  - Once a minute while it runs, one "load" line: the video's frames per second and its slowest second, and the CPU's
+ *    load by process (sysload.c), to tell whether 60 fps (WCP_MAX_FPS) fits.
+ *  - When it ends, the session's frames per second.
+ * Reading the counts costs nothing; /proc is read once a minute, and only during a session. */
+#define PROJECTING_PATH RUN_DIR "/projecting"
+static struct sl_snap sl_snaps[2];
+static void projecting_write(int on, int wireless) {
+    char b[64];
+    int n = snprintf(b, sizeof b, "%d %d %s\n", (int)getpid(), on, wireless ? "wireless" : "wired");
+    int fd = open(PROJECTING_PATH ".tmp", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    if (write(fd, b, (size_t)n) == n) rename(PROJECTING_PATH ".tmp", PROJECTING_PATH);
+    close(fd);
+}
+static void *stats_thread(void *arg) {
+    struct ss_watch w;
+    struct sl_snap *a = &sl_snaps[0], *b = &sl_snaps[1], *t;
+    char line[520], load[40];
+    long now, began = 0, minute = 0, audio_minute = uptime_s();
+    uint32_t df, frames = 0, all = 0;
+    int slowest = -1, wireless = 0, change;
+    (void)arg;
+    memset(&w, 0, sizeof w);
+    w.starts = ss_read(SS_START); w.stops = ss_read(SS_STOP); w.frames = ss_read(SS_FRAME);
+    for (;;) {
+        sleep(1);
+        now = uptime_s();
+        change = ss_update(&w, ss_read(SS_START), ss_read(SS_STOP), ss_read(SS_FRAME), &df);
+        if (change > 0) {
+            wireless = wcp_owned;
+            projecting_write(1, wireless);
+            began = minute = now; frames = all = 0; slowest = -1;
+            sl_take(a, "/proc", 1);
+            wlog("video stream started (%s): a phone is projecting; no log copies to a card until it ends", wireless ? "wireless" : "wired");
+        } else if (change < 0) {
+            projecting_write(0, wireless);
+            all += df;
+            wlog("video stream ended (%s, %ld s): %u frames, %.1f fps", wireless ? "wireless" : "wired", now - began, all,
+                 now > began ? (double)all / (double)(now - began) : 0.0);
+        } else if (w.on) {
+            /* The first second after the start is a partial one: left out of the slowest. */
+            if (now - began > 1 && (slowest < 0 || (int)df < slowest)) slowest = (int)df;
+            frames += df; all += df;
+            if (now - minute >= 60) {
+                sl_take(b, "/proc", 1);
+                sl_line(a, b, (int)getpid(), line, sizeof line);
+                wlog("load (%s, %ld s): video %.1f fps, slowest second %d; %s", wireless ? "wireless" : "wired",
+                     now - minute, (double)frames / (double)(now - minute), slowest < 0 ? 0 : slowest, line);
+                t = a; a = b; b = t;
+                minute = now; frames = 0; slowest = -1;
+            }
+        }
+        if (now - audio_minute >= 60) {
+            audio_minute = now;
+            cpu_load(load, sizeof load);
+            rt_audio_poll(now, load);
+            prompt_audio_poll(prompt_now_us());
+        }
+    }
+    return NULL;
+}
+
+int RTPJitterBufferInit(void *ctx, const void *in, const void *out, uint32_t ms) {
+    static int (*real)(void *, const void *, const void *, uint32_t);
+    int wireless = wcp_owned, r;
+    uint32_t use;
+    if (!real) real = (int (*)(void *, const void *, const void *, uint32_t))dlsym(RTLD_NEXT, "RTPJitterBufferInit");
+    if (!real) return -6700;
+    use = rt_audio_buffer_ms(ms, wireless);
+    r = real(ctx, in, out, use);
+    if (r != 0 && use != ms) { /* its own error path has freed what it took: try the stock buffer */
+        wlog("realtime audio: a %u ms buffer failed (%d); %u ms instead", use, r, ms);
+        r = real(ctx, in, out, use = ms);
+    }
+    if (r == 0 && ctx) rt_audio_started(ctx, ms, use, wireless, uptime_s());
+    return r;
+}
+void RTPJitterBufferFree(void *ctx) {
+    static void (*real)(void *);
+    if (!real) real = (void (*)(void *))dlsym(RTLD_NEXT, "RTPJitterBufferFree");
+    if (ctx) rt_audio_ended(ctx, uptime_s()); /* before the stock call clears the counts */
+    if (real) real(ctx);
+}
+
 /* libcarplayserver creates the AirPlay server when a session starts (carplayserver_start, called inside
  * libcarplayserver itself, so a wrapper of it is never reached). These are called across libraries and so do
  * reach the preload. DNSServiceRegister (below) is a second trigger: it runs while the server starts and
@@ -481,7 +662,11 @@ int AirPlayReceiverServerCreate(void **out) {
     int r;
     if (!real) real = (int (*)(void **))dlsym(RTLD_NEXT, "AirPlayReceiverServerCreate");
     r = real ? real(out) : -1;
-    if (r == 0 && wcp_owned) wireless_config(1, "server created");
+    if (r == 0) {
+        pthread_mutex_lock(&session_lock);
+        if (wcp_owned) wireless_config(1, "server created");
+        pthread_mutex_unlock(&session_lock);
+    }
     return r;
 }
 int AirPlayReceiverServerCreateWithConfigFilePath(void *path, void **out) {
@@ -489,7 +674,11 @@ int AirPlayReceiverServerCreateWithConfigFilePath(void *path, void **out) {
     int r;
     if (!real) real = (int (*)(void *, void **))dlsym(RTLD_NEXT, "AirPlayReceiverServerCreateWithConfigFilePath");
     r = real ? real(path, out) : -1;
-    if (r == 0 && wcp_owned) wireless_config(1, "server created");
+    if (r == 0) {
+        pthread_mutex_lock(&session_lock);
+        if (wcp_owned) wireless_config(1, "server created");
+        pthread_mutex_unlock(&session_lock);
+    }
     return r;
 }
 
@@ -516,7 +705,51 @@ static int server_running(void) {
     pthread_mutex_unlock((pthread_mutex_t *)(v + 4));
     return r;
 }
-static int start_session(void) {
+/* Ours no longer: wcp_owned cleared first, then the stock config back, both under session_lock, so a server created
+ * meanwhile can never put the wireless config back for a wired session that follows. */
+static void disown(const char *when) {
+    pthread_mutex_lock(&session_lock);
+    wcp_owned = 0;
+    wireless_config(0, when);
+    pthread_mutex_unlock(&session_lock);
+    pthread_mutex_lock(&lock); iap_live = 0; pthread_mutex_unlock(&lock); /* that AirPlay session ends with the detach */
+}
+/* Settings from a card (docs/switches-and-logs.md, "Settings from a card"): wcp-init keeps the allowed keys of a card's
+ * wcp.conf in CARD_CONF_PATH; read at the start of each wireless session, so a card changes them without a restart.
+ * A key not there (or not valid) goes back to wcp.conf's value from the service's start. */
+#define CARD_CONF_PATH "/storage/data/wcp/card.conf"
+static void card_settings(void) {
+    char v[16], b[16], said[96] = ""; long x; size_t u;
+    max_fps = boot_max_fps;
+    if (!card_value(CARD_CONF_PATH, "WCP_MAX_FPS", v, sizeof v)) {
+        if (card_number(v, 1, 60, &x)) wlog("card settings: WCP_MAX_FPS=%s is not 1-60; wcp.conf's %d", v, boot_max_fps);
+        else { max_fps = (int)x; snprintf(said, sizeof said, "WCP_MAX_FPS=%ld", x); }
+    }
+    snprintf(b, sizeof b, "%s", boot_buffer);
+    if (!card_value(CARD_CONF_PATH, "WCP_AUDIO_BUFFER_MS", v, sizeof v)) {
+        if (card_number(v, 0, RT_AUDIO_MAX_MS, &x) || (x > 0 && x < 10))
+            wlog("card settings: WCP_AUDIO_BUFFER_MS=%s is not 0 or 10-%d; wcp.conf's", v, RT_AUDIO_MAX_MS);
+        else {
+            snprintf(b, sizeof b, "%ld", x);
+            u = strlen(said);
+            snprintf(said + u, sizeof said - u, "%sWCP_AUDIO_BUFFER_MS=%ld", u ? ", " : "", x);
+        }
+    }
+    rt_audio_configure(b);
+    snprintf(b, sizeof b, "%s", boot_prompt);
+    if (!card_value(CARD_CONF_PATH, "WCP_PROMPT_BUFFER_MS", v, sizeof v)) {
+        if (card_number(v, 0, PROMPT_MAX_MS, &x) || (x > 0 && x < PROMPT_MIN_MS))
+            wlog("card settings: WCP_PROMPT_BUFFER_MS=%s is not 0 or %d-%d; wcp.conf's", v, PROMPT_MIN_MS, PROMPT_MAX_MS);
+        else {
+            snprintf(b, sizeof b, "%ld", x);
+            u = strlen(said);
+            snprintf(said + u, sizeof said - u, "%sWCP_PROMPT_BUFFER_MS=%ld", u ? ", " : "", x);
+        }
+    }
+    prompt_audio_configure(b);
+    if (said[0]) wlog("card settings for this session (%s): %s", CARD_CONF_PATH, said);
+}
+static int start_session_locked(void) {
     void *self = instance();
     void (*detect)(void *, int) = (void (*)(void *, int))
         sym("_ZN17SVPCarPlay_Server33OnCarplayDeviceDetectStatusChangeE26SVPAppleDeviceDetectStatus");
@@ -526,10 +759,11 @@ static int start_session(void) {
     int again;
     if (*(volatile int *)((char *)self + ATTACH_OFFSET)) return wcp_owned ? 0 : -3; /* wired wins */
     again = *(volatile int *)((char *)self + SERVER_THREAD_OFFSET) != 0;
-    wcp_owned = 1;
+    card_settings(); /* before the server is made: set_max_fps and the audio buffer read them */
+    pthread_mutex_lock(&session_lock); wcp_owned = 1; session_gen++; pthread_mutex_unlock(&session_lock);
     detect(self, 0);
     set_sources(self, 2); /* as the wired "authentication passed" step does, before the session starts */
-    if (start(self, 0) != 1) { detect(self, 1); wireless_config(0, "start failed"); wcp_owned = 0; return -4; } /* SW0317 returns 1 on success */
+    if (start(self, 0) != 1) { detect(self, 1); disown("start failed"); return -4; } /* SW0317 returns 1 on success */
     /* StartCarplaySession makes the thread that runs carplayserver_start only once per process. Every later
      * session needs the AirPlay server started again, which the end of the previous one (detect 1,
      * carplayserver_stop) left stopped: wired, ipodservice's "authentication passed" does it with
@@ -541,16 +775,50 @@ static int start_session(void) {
     }
     return 0;
 }
-static int stop_session(void) {
+static int stop_session_locked(void) {
     void *self = instance();
     void (*detect)(void *, int) = (void (*)(void *, int))
         sym("_ZN17SVPCarPlay_Server33OnCarplayDeviceDetectStatusChangeE26SVPAppleDeviceDetectStatus");
     if (!self || !detect) return -2;
     if (!wcp_owned) return 0; /* never detach a wired session */
-    detect(self, 1);
-    wireless_config(0, "session stopped");
-    wcp_owned = 0;
+    detect(self, 1); /* still ours meanwhile: the stock teardown's last-mode calls stay stubbed */
+    disown("session stopped");
     return 0;
+}
+/* On success *gen is the number of the session now ours: a new one, or the one already running for a second start.
+ * Read before control_lock is let go, so no stop or start can come between the session and its number. */
+static int start_session(unsigned *gen) {
+    int r;
+    pthread_mutex_lock(&control_lock);
+    r = start_session_locked();
+    if (!r) { pthread_mutex_lock(&session_lock); *gen = session_gen; pthread_mutex_unlock(&session_lock); }
+    pthread_mutex_unlock(&control_lock);
+    return r;
+}
+static int stop_session(void) {
+    int r;
+    pthread_mutex_lock(&control_lock); r = stop_session_locked(); pthread_mutex_unlock(&control_lock);
+    return r;
+}
+/* wcpd's "stop <gen>": only session gen, and only while it is still ours. A stop that wcpd sent for a session that has
+ * ended since (AirPlay ended and orphan_stop ran, or a newer start took over) changes nothing; *now is then the current
+ * number, for the log. Returns 1 when the session was stopped, with stop_session_locked's result in *r. */
+static int stop_session_gen(unsigned gen, unsigned *now, int *r) {
+    int done = 0;
+    pthread_mutex_lock(&control_lock);
+    if (wcp_owned && session_gen == gen) { *r = stop_session_locked(); done = 1; }
+    *now = session_gen;
+    pthread_mutex_unlock(&control_lock);
+    return done;
+}
+/* event_iap's stop for a session that AirPlay ended while no wcpd was connected; skipped if a new start came first. */
+static void *orphan_stop(void *arg) {
+    unsigned gen = (unsigned)(uintptr_t)arg; int r = 0, done = 0;
+    pthread_mutex_lock(&control_lock);
+    if (wcp_owned && session_gen == gen) { r = stop_session_locked(); done = 1; }
+    pthread_mutex_unlock(&control_lock);
+    if (done) wlog("AirPlay ended with no wcpd connected: session stopped -> %d", r);
+    return NULL;
 }
 /* The SW0317 Bonjour record has no pk entry, so read the Ed25519 key from the pairing identity. */
 static void load_public_key(void) {
@@ -590,8 +858,17 @@ static void mfi_sign(int fd, const char *hex) {
     if (r || !p) { char b[40]; wlog("MFi signature failed: %d", r); snprintf(b, sizeof b, "err mfi %d\n", r); send_line(fd, b); return; }
     hex_reply(fd, p, n); free(p);
 }
+/* A session number as wcpd sends it: decimal digits only, within unsigned. */
+static int parse_gen(const char *s, unsigned *gen) {
+    unsigned long v; char *e;
+    if (*s < '0' || *s > '9') return -1;
+    errno = 0; v = strtoul(s, &e, 10);
+    if (*e || errno || (unsigned long)(unsigned)v != v) return -1;
+    *gen = (unsigned)v;
+    return 0;
+}
 static void handle(int fd, char *l) {
-    char b[520]; int r;
+    char b[520]; int r; unsigned gen = 0, now;
     if (!strcmp(l, "ping")) send_line(fd, "ok\n");
     else if (!strcmp(l, "info")) {
         pthread_mutex_lock(&lock);
@@ -600,8 +877,19 @@ static void handle(int fd, char *l) {
                                adv_port, adv_deviceid, adv_pk, adv_srcvers, adv_features, adv_name);
         else snprintf(b, sizeof b, "err not-advertised\n");
         pthread_mutex_unlock(&lock); send_line(fd, b);
-    } else if (!strcmp(l, "start")) { r = start_session(); wlog("start session -> %d", r); snprintf(b, sizeof b, r ? "err start %d\n" : "ok\n", r); send_line(fd, b); }
-    else if (!strcmp(l, "stop")) { r = stop_session(); wlog("stop session -> %d", r); snprintf(b, sizeof b, r ? "err stop %d\n" : "ok\n", r); send_line(fd, b); }
+    } else if (!strcmp(l, "start")) {
+        r = start_session(&gen);
+        if (r) { wlog("start session -> %d", r); snprintf(b, sizeof b, "err start %d\n", r); }
+        else { wlog("start session -> 0 (session %u)", gen); snprintf(b, sizeof b, "ok %u\n", gen); }
+        send_line(fd, b);
+    } else if (!strcmp(l, "stop")) { /* the old form: whatever wireless session runs */
+        r = stop_session(); wlog("stop session -> %d", r); snprintf(b, sizeof b, r ? "err stop %d\n" : "ok\n", r); send_line(fd, b);
+    } else if (!strncmp(l, "stop ", 5)) {
+        if (parse_gen(l + 5, &gen)) { wlog("stop with a bad session number: %.40s", l + 5); send_line(fd, "err unknown\n"); }
+        else if (stop_session_gen(gen, &now, &r)) {
+            wlog("stop session %u -> %d", gen, r); snprintf(b, sizeof b, r ? "err stop %d\n" : "ok\n", r); send_line(fd, b);
+        } else { wlog("stop for an ended session (gen %u, now %u): nothing to stop", gen, now); send_line(fd, "ok\n"); }
+    }
     else if (!strcmp(l, "mfi-cert")) mfi_cert(fd);
     else if (!strncmp(l, "mfi-sign ", 9)) mfi_sign(fd, l + 9);
     else send_line(fd, "err unknown\n");
@@ -683,10 +971,18 @@ static void *server(void *arg) {
     memset(&a, 0, sizeof a); a.sun_family = AF_UNIX; snprintf(a.sun_path, sizeof a.sun_path, "%s", SOCK_PATH);
     if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 1)) { wlog("control socket failed: %s", strerror(errno)); return NULL; }
     for (;;) {
-        char buf[512]; size_t used = 0; int c = accept(s, NULL, NULL);
+        char buf[512], ev[48]; size_t used = 0; int live, power, c = accept(s, NULL, NULL); unsigned gen;
         if (c < 0) continue;
-        wlog("wcpd connected");
-        pthread_mutex_lock(&lock); client_fd = c; pthread_mutex_unlock(&lock);
+        /* A wcpd started again learns the radio's power, and that AirPlay is up, at once, as the one before did from
+         * the callbacks: power first, then AirPlay with the session it belongs to. Under lock, so neither can cross a
+         * newer event from event_iap or the power hook. */
+        pthread_mutex_lock(&lock);
+        client_fd = c; live = iap_live; power = power_on; gen = iap_gen;
+        if (power >= 0) send_line(c, power ? "event power 1\n" : "event power 0\n");
+        if (live) { snprintf(ev, sizeof ev, "event iap 1 %u\n", gen); send_line(c, ev); }
+        pthread_mutex_unlock(&lock);
+        if (live) wlog("wcpd connected; power %s; Wi-Fi iAP is up: event iap 1 %u sent", power < 0 ? "not known" : power ? "on" : "off", gen);
+        else wlog("wcpd connected; power %s", power < 0 ? "not known" : power ? "on" : "off");
         for (;;) {
             ssize_t n = recv(c, buf + used, sizeof buf - used - 1, 0); char *nl;
             if (n <= 0) break;
@@ -699,11 +995,20 @@ static void *server(void *arg) {
         }
         pthread_mutex_lock(&lock); client_fd = -1; pthread_mutex_unlock(&lock); close(c);
         wlog("wcpd disconnected");
+        /* wcpd died, was stopped (standby, unplug) or exited: nobody is left to send stop. A session kept as ours
+         * kept the USB port in host mode and the last-mode calls stubbed, so wired CarPlay failed until reboot. */
+        if (wcp_owned) {
+            int r = stop_session();
+            wlog("wcpd gone during a wireless session: session stopped -> %d", r);
+        }
     }
 }
 __attribute__((constructor)) static void init(void) {
-    pthread_t t; const char *p = getenv("WCP_ENABLED");
+    pthread_t t; const char *p = getenv("WCP_ENABLED"), *lib;
     char exe[128]; ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    /* First, in every process this library is loaded into: the video stream's trampolines go on to the real functions
+     * whatever else happens here (any process the service starts inherits LD_PRELOAD). */
+    int bound = ss_bind(&lib);
     if (!p || strcmp(p, "1") || n <= 0) return;
     exe[n] = 0;
     if (!strstr(exe, "carplayservice")) return;
@@ -713,9 +1018,26 @@ __attribute__((constructor)) static void init(void) {
         if (*e || v < 1 || v > 60) wlog("WCP_MAX_FPS=%s: not 1-60; maxFPS left at airplay.conf's", p);
         else max_fps = (int)v;
     }
-    wlog("loaded into %s", exe);
+    boot_max_fps = max_fps;
+    if ((p = getenv("WCP_AUDIO_BUFFER_MS"))) snprintf(boot_buffer, sizeof boot_buffer, "%s", p);
+    rt_audio_set_log(wlog);
+    rt_audio_configure(boot_buffer);
+    if (rt_audio_buffer_ms(0, 1)) wlog("loaded into %s; realtime audio over Wi-Fi: %u ms buffer", exe, rt_audio_buffer_ms(0, 1));
+    else wlog("loaded into %s; realtime audio over Wi-Fi: the stock buffer", exe);
+    if ((p = getenv("WCP_PROMPT_BUFFER_MS"))) snprintf(boot_prompt, sizeof boot_prompt, "%s", p);
+    prompt_audio_set_log(wlog);
+    prompt_audio_configure(boot_prompt);
+    prompt_hooks_on = 1;
+    if (prompt_audio_ms() > 0)
+        wlog("prompt audio, wired and wireless: %d ms buffer, fed every %d us (stock: 20 ms, %d us); counted",
+             prompt_audio_ms(), PROMPT_FEED_SLEEP_US, PROMPT_STOCK_SLEEP_US);
+    else wlog("prompt audio, wired and wireless: the stock buffer; counted");
+    if (bound == SS_CALLS) wlog("video stream calls (start, stop, frames) bound to %s", lib);
+    else wlog("video stream calls: %d of %d found; no frame counts, and the scripts never see a phone projecting", bound, SS_CALLS);
+    unlink(PROJECTING_PATH); /* a service that ended during a session left it */
     if (!pthread_create(&t, NULL, server, NULL)) pthread_detach(t);
     if (!pthread_create(&t, NULL, theme_thread, NULL)) pthread_detach(t);
+    if (!pthread_create(&t, NULL, stats_thread, NULL)) pthread_detach(t);
 }
 
 /* The CarPlay video probe (off unless WCP_VIDEO_PROBE is set); one translation unit, so the build scripts are unchanged. */

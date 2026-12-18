@@ -4,7 +4,11 @@ W=/svp/wcp
 D=/storage/data/wcp
 R=/tmp/run/wcp
 export PATH=$W/bin:/sbin:/usr/sbin:/bin:/usr/bin:/svp/bin
+# Settings: the defaults, then wcp.d/*.conf in name order (an add-on's image, such as desay-aa's 50-desay-aa.conf, drops
+# its values there instead of editing this script or wcp.conf), then the radio's own copy, which wins. The wrapper
+# (carplayservice) and wcp-hotplug read them in the same order.
 . "$W/wcp.conf"
+for f in "$W"/wcp.d/*.conf; do [ -f "$f" ] && . "$f"; done
 [ -f "$D/wcp.conf" ] && . "$D/wcp.conf"
 mkdir -p "$D" "$R"
 
@@ -42,6 +46,17 @@ size() { stat -c %s "$1" 2>/dev/null || echo 0; }
 UDEV_RUN=$( [ -f /etc/udev/udev.conf ] && . /etc/udev/udev.conf; echo "${udev_run:-/run/udev}" )
 RULE=$UDEV_RUN/rules.d/zz-wcp-dongle-disk.rules  # after usb-if.rules, the radio's last
 note() { read -r up _ < /proc/uptime; echo "[$up] [wcp-init] $*" >> "$D/wcp.log"; }
+
+# True when PID is a live main run of this script: "sh .../wcp-init" with no sub-command, so the script's path is the
+# last word of its command line (under qemu-user, as in the tests, the emulator's path comes first). Its subshells share
+# that command line; a pid reused by any other program, or by a sub-command (cards, rotate, ...), does not count.
+main_alive() {
+    case $1 in ''|*[!0-9]*) return 1 ;; esac
+    set -- $(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null)
+    [ $# -ge 2 ] || return 1
+    for a; do :; done
+    [ "${a##*/}" = wcp-init ]
+}
 
 hotplug_wanted() {
     [ "${WCP_HOTPLUG:-1}" = 1 ] && [ -n "$WCP_USB_CDROM_IDS" ] && [ ! -e "$D/wcp-off" ] && [ ! -e "$D/hotplug-off" ]
@@ -88,16 +103,27 @@ rotate_logs() {
     done
     sync
 }
-[ "$1" = rotate ] && { rotate_logs; exit 0; }
+# A restart of the service while this boot's main run still runs: its programs still write the live logs, and moving
+# them away would lose the rest of this boot's logs.
+if [ "$1" = rotate ]; then
+    p=$(cat "$R/init.pid" 2>/dev/null)
+    if main_alive "$p"; then note "logs not rotated: the main run ($p) still writes them"
+    else rotate_logs; fi
+    exit 0
+fi
 
-# Writers append, so emptying a live file is safe while it is open.
+# Writers append, so emptying a live file is safe while it is open. One ls for every size (it runs once a minute).
 cap_logs() {
-    for f in $LOGS; do
-        p=$D/$f c=$(cap_of "$f")
-        [ "$(size "$p")" -gt "$c" ] || continue
+    ls -ln "$D" > "$R/logs.ls" 2>/dev/null || return 0
+    while read -r _ _ _ _ sz _ _ _ f; do
+        case " $LOGS " in *" $f "*) ;; *) continue ;; esac
+        p=$D/$f c=$CAP
+        [ "$f" = carplayservice.log ] && c=$((CAP * 8))
+        case $sz in ''|*[!0-9]*) continue ;; esac
+        [ "$sz" -gt "$c" ] || continue
         if [ -e "$p.first" ]; then tail -c "$c" "$p" > "$p.prev"; else head -c "$c" "$p" > "$p.first"; fi
         : > "$p"
-    done
+    done < "$R/logs.ls"
 }
 
 space_low() {
@@ -111,27 +137,60 @@ trim_logs() {
     echo "[wcp] /storage is nearly full; logs are being emptied" >> "$D/wcp.log"
 }
 
-# The kernel log is lost on a crash or reboot, so keep a copy on /storage while it changes. Often in the
-# first 10 minutes, then at most every 2 minutes to limit flash writes.
+# The kernel log is lost on a crash or reboot, so keep a copy on /storage while it changes: every 30 seconds in the
+# first 10 minutes, then at most every 2 minutes, to limit flash writes and processes (docs/how-it-works.md, "The
+# helpers and the CPU").
 kmsg_snapshot() {
-    [ "$n" -lt 300 ] || [ $((n % 60)) -eq 0 ] || return
+    if [ "$n" -lt 300 ]; then [ $((n % 15)) -eq 0 ] || return; else [ $((n % 60)) -eq 0 ] || return; fi
     k=$(dmesg 2>/dev/null | tail -n 1)
     [ "$k" = "$kmsg_last" ] && return
     kmsg_last=$k
-    dmesg 2>/dev/null | tail -c "$KMSG_CAP" > "$D/kmsg.tmp" && mv -f "$D/kmsg.tmp" "$D/kmsg.txt"
+    dmesg 2>/dev/null | tail -c "$KMSG_CAP" > "$D/kmsg.tmp" && mv -f "$D/kmsg.tmp" "$D/kmsg.txt" && sync
 }
 
+# The radio's state for a card: nothing secret in it (no Wi-Fi password; hostapd.conf is not shown).
 state() {
     echo "== uptime"; cat /proc/uptime
     echo "== modules"; lsmod
     echo "== interfaces"; ip addr
     echo "== wifi"; iw dev
     echo "== bluetooth"; hciconfig -a
-    echo "== dhcp leases"; [ -e "$R/udhcpd.leases" ] && dumpleases -f "$R/udhcpd.leases"
+    # How long paging a phone waits for its answer (not in -a), and the class as the controller holds it now: wcpd's
+    # mgmt set-up rebuilds it after hciconfig set it.
+    echo "== bluetooth page timeout"; hciconfig "$WCP_HCI" pageto
+    echo "== bluetooth class"; hciconfig "$WCP_HCI" class
+    # Addresses and their leases' expiry only: the host name column (35-54 in busybox's dumpleases) is the phone's own
+    # name.
+    echo "== dhcp leases"; [ -e "$R/udhcpd.leases" ] && dumpleases -f "$R/udhcpd.leases" | cut -c1-34,55-
     echo "== processes"; ps
     echo "== memory"; free
     echo "== storage"; df -k
 }
+
+# "wcp-init state FILE": the snapshot above alone, into FILE, for a copier of its own (desay-aa's card copier, which
+# takes 330 Air's logs with its own and turns WCP_CARD_LOGS off: docs/switches-and-logs.md). A stuck driver can make iw
+# or hciconfig hang, so the snapshot runs in the background, into $R, and this returns within about 3 seconds; FILE is
+# then left absent. A snapshot that hangs is not killed (that would kill the subshell and leave the hanging program,
+# orphaned): it keeps its pid in state-cmd.pid, which it removes when it ends, and while it lives none is started.
+# Nothing else of this script runs.
+if [ "$1" = state ]; then
+    f=${2:-}
+    [ -n "$f" ] || { echo "usage: wcp-init state FILE" >&2; exit 2; }
+    rm -f "$f"
+    p=; { read -r p < "$R/state-cmd.pid"; } 2>/dev/null
+    if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo "wcp-init state: an earlier snapshot still hangs" >&2; exit 1; fi
+    rm -f "$R/state.snap" "$R/state.snap.tmp"
+    ( state > "$R/state.snap.tmp" 2>&1 && mv -f "$R/state.snap.tmp" "$R/state.snap"; rm -f "$R/state-cmd.pid" ) \
+        </dev/null >/dev/null 2>&1 &
+    p=$!
+    echo "$p" > "$R/state-cmd.pid"
+    w=0
+    while kill -0 "$p" 2>/dev/null && [ "$w" -lt 3 ]; do sleep 1; w=$((w + 1)); done
+    if kill -0 "$p" 2>/dev/null; then echo "wcp-init state: no snapshot in 3 s" >&2; exit 1; fi
+    rm -f "$R/state-cmd.pid"
+    mv -f "$R/state.snap" "$f" 2>/dev/null && exit 0
+    exit 1
+fi
 
 # SSH into the radio from a laptop on the dongle's access point. Our own static dropbear (2024.86, built
 # with config/dropbear-authkeys-dir.patch), listening only on the access point's address. Public keys
@@ -210,6 +269,12 @@ mirror_start() {
 
 copy_logs() {
     t="$1/wcp-logs"
+    # A stuck driver can make iw or hciconfig hang, so the snapshot runs on its own, skipped while one still runs. It
+    # writes to RAM; this copy waits up to 3 seconds for it (copies are rare now: card in, session end, standby).
+    if ! { [ -f "$R/state.pid" ] && kill -0 "$(cat "$R/state.pid")" 2>/dev/null; }; then
+        ( state > "$R/state.tmp" 2>&1 && mv -f "$R/state.tmp" "$R/state.txt" ) &
+        echo $! > "$R/state.pid"
+    fi
     for f in $LOGS; do
         for s in "" .first .prev .1 .2; do
             if [ -f "$D/$f$s" ]; then cp -f "$D/$f$s" "$t/"; else rm -f "$t/$f$s"; fi
@@ -236,22 +301,23 @@ copy_logs() {
     dmesg > "$t/dmesg.tmp" 2>/dev/null && mv -f "$t/dmesg.tmp" "$t/dmesg.txt"
     # The /storage copy too: on one radio run dmesg.txt on the card stopped at 6 s while wcp.log went on.
     [ -f "$D/kmsg.txt" ] && cp -f "$D/kmsg.txt" "$t/dmesg.saved.txt"
-    # The stock services' own logs, when the stock debug switch is on (wcp-debug, below): they go to syslogd's
-    # /var/log/messages (RAM only, 5 MB per file, lost at power off) with the kernel's messages.
-    for f in /var/log/messages /var/log/messages.0; do
-        [ -f "$f" ] || continue
-        mkdir -p "$t/stock" 2>/dev/null && tail -c 2097152 "$f" > "$t/stock/${f##*/}.txt"
-    done
-    if [ -f "$R/state.txt" ]; then cp -f "$R/state.txt" "$t/"; else rm -f "$t/state.txt"; fi
+    # The stock services' own logs, only while the stock debug switch is ours (wcp-debug, below): they go to syslogd's
+    # /var/log/messages (RAM only, 5 MB per file, lost at power off) with the kernel's messages. Without it, up to 2 MB
+    # copied each time for little (until 15 December 2026 it was copied every time).
+    if [ -e "$D/debug.flag.ours" ]; then
+        for f in /var/log/messages /var/log/messages.0; do
+            [ -f "$f" ] || continue
+            mkdir -p "$t/stock" 2>/dev/null && tail -c 2097152 "$f" > "$t/stock/${f##*/}.txt"
+        done
+    elif [ -d "$t/stock" ]; then
+        rm -rf "$t/stock"
+    fi
     for d in /sys/bus/usb/devices/*; do
         [ -r "$d/idVendor" ] && echo "${d##*/} $(cat "$d/idVendor"):$(cat "$d/idProduct") $(cat "$d/product" 2>/dev/null)"
     done > "$t/usb.txt" 2>/dev/null
-    # A stuck driver can make iw or hciconfig hang, so this runs on its own and is skipped while busy. It writes to
-    # RAM, and the next copy takes it to the card: the card may be read-only again by the time it finishes.
-    if ! { [ -f "$R/state.pid" ] && kill -0 "$(cat "$R/state.pid")" 2>/dev/null; }; then
-        ( state > "$R/state.tmp" 2>&1 && mv -f "$R/state.tmp" "$R/state.txt" ) &
-        echo $! > "$R/state.pid"
-    fi
+    w=0
+    while [ "$w" -lt 3 ] && [ -f "$R/state.pid" ] && kill -0 "$(cat "$R/state.pid")" 2>/dev/null; do sleep 1; w=$((w + 1)); done
+    if [ -f "$R/state.txt" ]; then cp -f "$R/state.txt" "$t/"; else rm -f "$t/state.txt"; fi
     sync
 }
 
@@ -262,9 +328,11 @@ card_ro() {
     done < /proc/mounts
     return 1
 }
-# copy_logs_to MOUNTPOINT: copy_logs, on a read-only card made writable for the copy and read-only again after it.
-# Nothing else on the card is written. If the remount is refused, that card gets no logs (noted once per boot).
+# copy_logs_to MOUNTPOINT [WHY]: copy_logs, on a read-only card made writable for the copy and read-only again after
+# it. Nothing else on the card is written. If the remount is refused, that card gets no logs (noted once per boot).
+# WHY goes to wcp.log first, so the copy carries the line.
 copy_logs_to() {
+    [ -n "${2:-}" ] && note "cards: logs copied to $1 ($2)"
     k=$R/card-ro$(echo "$1" | tr / _)
     if card_ro "$1"; then
         [ -e "$k" ] && return
@@ -278,27 +346,123 @@ copy_logs_to() {
     fi
 }
 
+# The radio in standby (the car switched off): the CarPlay hook's $R/power, "on" or "off". Shell built-ins only.
+standby() { _pw=; { read -r _pw < "$R/power"; } 2>/dev/null; [ "$_pw" = off ]; }
+
+# The phone is projecting: CarPlay's video stream runs (the CarPlay hook's $R/projecting, wired or wireless), or what an
+# add-on names in WCP_PROJECTING_FILES (desay-aa adds Android Auto on screen). Each file holds "<pid> <1|0> ..."; only
+# a 1 from a live process counts. Shell built-ins only: this runs every 2 seconds.
+projecting() {
+    for f in ${WCP_PROJECTING_FILES:-$R/projecting}; do
+        _p= _on=
+        { read -r _p _on _ < "$f"; } 2>/dev/null
+        [ "$_on" = 1 ] && [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null && return 0
+    done
+    return 1
+}
+
+# Settings from a card (docs/switches-and-logs.md, "Settings from a card"): a wcp.conf at the root of a card, read
+# line by line, never run. Only CARD_KEYS are taken, as whole numbers, into $D/card.conf, which the CarPlay hook reads
+# at the start of each wireless session; any other key is noted and left. The last card's file wins: one without the
+# keys clears them, and the radio's own wcp.conf (or the defaults) applies again.
+CARD_KEYS="WCP_MAX_FPS WCP_AUDIO_BUFFER_MS WCP_PROMPT_BUFFER_MS"
+card_settings() { # FILE on a card
+    [ "$(size "$1")" -le 4096 ] || { note "card settings: $1 is larger than 4 KB; ignored"; return; }
+    out= left=
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line%"$CR"}
+        case $line in ''|'#'*) continue ;; esac
+        k=${line%%=*} v=${line#*=}
+        [ "$k" = "$line" ] && continue
+        k=${k#"${k%%[! ]*}"}
+        v=${v%%[ #	]*}; v=${v#\"}; v=${v%\"}
+        case " $CARD_KEYS " in *" $k "*) ;; *) left="$left $k"; continue ;; esac
+        case $v in ''|*[!0-9]*) left="$left $k"; continue ;; esac
+        out="$out$k=$v
+"
+    done < "$1"
+    [ -n "$left" ] && note "card settings: $1:$left left out (only $CARD_KEYS, as whole numbers, come from a card)"
+    if [ -z "$out" ]; then
+        [ -e "$D/card.conf" ] && { rm -f "$D/card.conf"; sync; note "card settings: none in $1; the radio's own from the next phone session"; }
+        return
+    fi
+    printf '%s' "$out" > "$D/card.conf.tmp"
+    if cmp -s "$D/card.conf.tmp" "$D/card.conf"; then rm -f "$D/card.conf.tmp"; return; fi
+    mv -f "$D/card.conf.tmp" "$D/card.conf"; sync
+    note "card settings from $1: $(echo $out) (from the next phone session)"
+}
+
+# What a card brings when it is put in (or seen at start-up): the colour theme, SSH keys, settings.
+card_in() { # MOUNTPOINT
+    m=$1
+    # The UI colour theme (docs/switches-and-logs.md): a wcp-theme file holding a colour as rrggbb (#4BA82E or
+    # 4ba82e), a name (amber, red, blue, green), or auto for the car coding's colour. Only its first line is
+    # read. Kept in $D/theme, so it stays with the card out; libwcp-carplay applies it within 2 seconds.
+    if [ -f "$m/wcp-theme" ]; then
+        t=$(head -n 1 "$m/wcp-theme" 2>/dev/null | head -c 32 | tr -d ' \t\r#' | tr 'A-Z' 'a-z')
+        case $t in
+        auto|off|stock) t=auto ;;
+        amber) t=ffbe00 ;; red) t=e90000 ;; blue) t=1e28ff ;; green) t=4ba82e ;;
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+        *) [ -e "$R/theme-bad" ] || { : > "$R/theme-bad"; note "theme: $m/wcp-theme is not rrggbb, a name or auto; ignored"; }; t= ;;
+        esac
+        if [ -n "$t" ] && [ "$t" != "$(cat "$D/theme" 2>/dev/null)" ]; then
+            echo "$t" > "$D/theme.tmp" && mv -f "$D/theme.tmp" "$D/theme"; sync; rm -f "$R/theme-bad"
+            note "theme: $t from $m/wcp-theme"
+        fi
+    fi
+    [ -f "$m/wcp-ssh-key.pub" ] && ssh_import_key "$m/wcp-ssh-key.pub"
+    [ -f "$m/wcp.conf" ] && card_settings "$m/wcp.conf"
+    return 0
+}
+
+# The card watcher, every 2 seconds for the whole boot (docs/switches-and-logs.md; docs/how-it-works.md, "The helpers
+# and the CPU"): card switches, settings and logs. A helper, so it runs at the lowest priority and starts as few
+# processes as it can: shell built-ins for each turn, a few programs a minute for the logs on /storage.
+# Logs go to a card with a wcp-logs folder only, and only with WCP_CARD_LOGS=1 (the default; an add-on with a card
+# copier of its own sets 0, and then every other card switch still works):
+#  - when the card (or its folder) is put in, at once;
+#  - when the phone stops projecting (the end of a session) and when the radio goes to standby (the car switched off);
+#  - never while a phone projects: each copy remounts the card, writes up to a few MB and syncs, on the single core
+#    the stream needs.
+# WCP_LOG_LIVE=1 copies as before 15 December 2026 as well: every 10 seconds while the logs change, at least every
+# minute, sessions included.
 watch_cards() {
     # One watcher per boot, even if the service is restarted.
     [ -f "$R/cards.pid" ] && kill -0 "$(cat "$R/cards.pid")" 2>/dev/null && return
     echo $$ > "$R/cards.pid"
+    renice 19 -p $$ >/dev/null 2>&1
     b=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
     if [ "$b" != "$(cat "$D/kmsg.boot" 2>/dev/null)" ]; then
         [ -f "$D/kmsg.txt" ] && mv -f "$D/kmsg.txt" "$D/kmsg.prev.txt"
         echo "$b" > "$D/kmsg.boot"
     fi
-    n=0; sig=; kmsg_last=
+    CR=$(printf '\r')
+    n=0; sig=; kmsg_last=; seen=; logs_seen=; was_busy=; was_off=
     while :; do
-        tick=; changed=
-        if [ $((n % 5)) -eq 0 ]; then # every 10 seconds
-            tick=1
-            if space_low; then trim_logs; else cap_logs; kmsg_snapshot; fi
-            sync
-            new=$(ls -ln "$D" 2>/dev/null)
+        tick=; changed=; why=
+        [ $((n % 5)) -eq 0 ] && tick=1 # every 10 seconds
+        if [ $((n % 30)) -eq 0 ]; then # every minute
+            if space_low; then trim_logs; else cap_logs; fi
+        fi
+        [ -n "$tick" ] && kmsg_snapshot
+        if [ "${WCP_LOG_LIVE:-0}" = 1 ] && [ -n "$tick" ]; then
+            # The kernel's log (kmsg.*) is left out of what counts as a change: every copy remounts the card, the
+            # card's driver logs each remount ("tfat error ... exfat_fsck_start()"), and that new line made the next
+            # copy, 10 s later, again and again (car, 14 December 2026: 2 MB every 13 s for 13 minutes).
+            new=$(ls -ln "$D" 2>/dev/null | grep -v ' kmsg\.')
             [ "$new" != "$sig" ] && { sig=$new; changed=1; }
         fi
+        busy=; projecting && busy=1
+        off=; standby && off=1
+        [ -n "$was_busy" ] && [ -z "$busy" ] && why="the phone stopped projecting"
+        [ -z "$was_off" ] && [ -n "$off" ] && why="standby"
+        was_busy=$busy; was_off=$off
+        now= logs_now=
         for m in $MEDIA; do
             [ -d "$m" ] || continue
+            now="$now $m "
+            case $seen in *" $m "*) ;; *) card_in "$m" ;; esac
             if [ -e "$m/wcp-off" ]; then
                 [ -e "$D/wcp-off" ] || { : > "$D/wcp-off"; sync; }
             elif [ -e "$m/wcp-on" ] && [ -e "$D/wcp-off" -o -s "$D/failcount" ]; then
@@ -335,29 +499,12 @@ watch_cards() {
                     [ "$(cat "$D/info-fails" 2>/dev/null)" != 0 ]; }; then
                 : > "$D/info-on"; rm -f "$D/info-off"; echo 0 > "$D/info-fails"; sync
             fi
-            # The UI colour theme (docs/switches-and-logs.md): a wcp-theme file holding a colour as rrggbb (#4BA82E or
-            # 4ba82e), a name (amber, red, blue, green), or auto for the car coding's colour. Only its first line is
-            # read. Kept in $D/theme, so it stays with the card out; libwcp-carplay applies it within 2 seconds.
-            if [ -f "$m/wcp-theme" ]; then
-                t=$(head -n 1 "$m/wcp-theme" 2>/dev/null | head -c 32 | tr -d ' \t\r#' | tr 'A-Z' 'a-z')
-                case $t in
-                auto|off|stock) t=auto ;;
-                amber) t=ffbe00 ;; red) t=e90000 ;; blue) t=1e28ff ;; green) t=4ba82e ;;
-                [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
-                *) [ -e "$R/theme-bad" ] || { : > "$R/theme-bad"; note "theme: $m/wcp-theme is not rrggbb, a name or auto; ignored"; }; t= ;;
-                esac
-                if [ -n "$t" ] && [ "$t" != "$(cat "$D/theme" 2>/dev/null)" ]; then
-                    echo "$t" > "$D/theme.tmp" && mv -f "$D/theme.tmp" "$D/theme"; sync; rm -f "$R/theme-bad"
-                    note "theme: $t from $m/wcp-theme"
-                fi
-            fi
-            # SSH: off stops it at once; on from the next start. Keys are checked every 10 seconds.
+            # SSH: off stops it at once; on from the next start. Keys come in with the card (card_in).
             if [ -e "$m/wcp-ssh-off" ]; then
                 [ -e "$D/ssh-off" ] || { : > "$D/ssh-off"; sync; }
             elif [ -e "$m/wcp-ssh-on" ] && [ -e "$D/ssh-off" ]; then
                 rm -f "$D/ssh-off"; sync
             fi
-            [ -n "$tick" ] && [ -f "$m/wcp-ssh-key.pub" ] && ssh_import_key "$m/wcp-ssh-key.pub"
             # Optional hook: looks at the card itself (read-only) every 10 seconds.
             [ -n "$tick" ] && [ -f "$W/hooks/card" ] && /bin/sh "$W/hooks/card" "$m"
             # The stock debug switch: /svp/etc/func_env.sh reads /storage/data/debug.flag at boot and starts
@@ -368,12 +515,18 @@ watch_cards() {
             elif [ -e "$m/wcp-debug-off" ] && [ -e "$D/debug.flag.ours" ]; then
                 rm -f /storage/data/debug.flag "$D/debug.flag.ours"; sync
             fi
-            [ -d "$m/wcp-logs" ] || continue
-            # At once for a new card, then every 10 seconds while logs change, and at least every minute.
-            if [ ! -e "$m/wcp-logs/usb.txt" ] || { [ -n "$tick" ] && { [ -n "$changed" ] || [ $((n % 30)) -eq 0 ]; }; }; then
-                copy_logs_to "$m"
-            fi
+            [ "${WCP_CARD_LOGS:-1}" = 1 ] && [ -d "$m/wcp-logs" ] || continue
+            logs_now="$logs_now $m "
+            case $logs_seen in
+            *" $m "*)
+                if [ -n "$why" ]; then copy_logs_to "$m" "$why"
+                elif [ "${WCP_LOG_LIVE:-0}" = 1 ] && [ -n "$tick" ] && { [ -n "$changed" ] || [ $((n % 30)) -eq 0 ]; }; then
+                    copy_logs_to "$m"
+                fi ;;
+            *) copy_logs_to "$m" "card in" ;;
+            esac
         done
+        seen=$now; logs_seen=$logs_now
         if [ -e "$D/wcp-off" ]; then hotplug_rule_off "wcp-off"
         elif [ -e "$D/hotplug-off" ]; then hotplug_rule_off "wcp-hotplug-off"; fi
         [ -e "$D/ssh-off" ] && ssh_stop "wcp-ssh-off"
@@ -387,6 +540,9 @@ exec >>"$D/wcp.log" 2>&1
 log() { read -r up _ < /proc/uptime; echo "[$up] [wcp-init] $*"; }
 step() { log "$*"; sync; } # milestones are forced to flash so a crash right after them keeps them
 fail() { log "stopping: $*"; sync; exit 1; }
+# The bring-up step now, for App-Connect's "Starting…" line (libwcp-appconnect): adapter, drivers, bluetooth, wifi,
+# phones. Gone with the dongle (teardown).
+stage() { echo "$1" > "$R/stage" 2>/dev/null; }
 # "wcp-init ssh": start SSH alone (for example after wcp-ssh-on, without restarting the radio).
 [ "$1" = ssh ] && { ssh_start; exit 0; }
 
@@ -401,10 +557,16 @@ fail() { log "stopping: $*"; sync; exit 1; }
 # through the mount), never through $R: Kanzi finds its scene through bin/vw_mp2017.kzb.cfg, which says
 # ../res/VW_MP2017.kzb relative to the program. Started from $R it found nothing and App-Connect aborted
 # ("Failed to open resource file", car and emulator, 24 November 2026).
+#
+# An add-on that changes App-Connect itself (desay-aa's Android Auto rebrand) owns it: with WCP_APPC_OWNER set, only a
+# call with the same WCP_CALLER mounts it (desay-aa's aa_run.sh: WCP_CALLER=aa, after its own change), and that caller
+# passes the MD5 of the program then in place as WCP_APPC_MD5. Neither is set by default: the SW0317 app, mounted here.
 APPC_BIN=/storage/app/sv.g5.mib2.appconnect/bin
-APPC_MD5=6e2d0e161630f6f2427714123cebf545
+APPC_MD5=${WCP_APPC_MD5:-6e2d0e161630f6f2427714123cebf545}
 appconnect_mount() {
     T=$R/appconnect-bin
+    [ -n "${WCP_APPC_OWNER:-}" ] && [ "${WCP_CALLER:-}" != "$WCP_APPC_OWNER" ] &&
+        { log "appconnect: left to the $WCP_APPC_OWNER launcher (after its rebrand)"; return; }
     [ "${WCP_APPCONNECT:-0}" = 1 ] || [ -e "$D/appconnect-on" ] || { log "appconnect: off (WCP_APPCONNECT=0)"; return; }
     [ -e "$D/wcp-off" ] || [ -e "$D/appconnect-off" ] && { log "appconnect: switched off"; return; }
     [ -f "$W/libwcp-appconnect.so" ] || { log "appconnect: library missing"; return; }
@@ -431,7 +593,8 @@ echo \$((f + 1)) > "\$D/appconnect-fails" 2>/dev/null || stock "\$@"
 sync
 export WCP_DONGLE_NAMES="${WCP_DONGLE_NAMES:-Realtek}" WCP_UI_PHONES="${WCP_UI_PHONES:-Phones}" \\
        WCP_UI_ADD_PHONE="${WCP_UI_ADD_PHONE:-+ Add phone}" WCP_UI_FORGET="${WCP_UI_FORGET:-Forget this phone?}" \\
-       WCP_UI_IDLE="${WCP_UI_IDLE:-CarPlay}" WCP_USB_IDS="${WCP_USB_IDS}"
+       WCP_UI_IDLE="${WCP_UI_IDLE:-CarPlay}" WCP_USB_IDS="${WCP_USB_IDS}" WCP_UI_SCREEN="${WCP_UI_SCREEN:-1}" WCP_UI_TIPS="${WCP_UI_TIPS:-1}" \\
+       WCP_USB_CDROM_IDS="${WCP_USB_CDROM_IDS}"
 LD_PRELOAD="\$W/libwcp-appconnect.so\${LD_PRELOAD:+:\$LD_PRELOAD}" exec "\$S" "\$@"
 X
     chmod 755 "$T/appconnect"
@@ -512,25 +675,67 @@ info_mount() {
 }
 [ "$1" = info ] && { info_mount; exit 0; }
 
-# A service that survives 90 seconds clears the crash counter, with or without a dongle.
+# A service that survives 90 seconds clears the crash counter, with or without a dongle; also after a restart of the
+# service that finds the main run below still running, since the wrapper counts every start.
 (
     sleep 90
     pidof carplayservice >/dev/null && echo 0 > "$D/failcount"
 ) &
+
+# One main run per boot. The wrapper starts one at every start of the service; after a restart of the service, a
+# second run overwrote init.pid and stage and then failed at insmod, or would have brought up a second access point
+# beside the first. The first one carries on; this one leaves it alone.
+p=$(cat "$R/init.pid" 2>/dev/null)
+if [ "$p" != $$ ] && main_alive "$p"; then log "main run $p still running; this start leaves it alone"; exit 0; fi
+
+# This run brings the dongle up (the stock fallback never gets here). While it lives and wcpd has not written
+# ui-state yet, App-Connect's Phones screen shows the phones list as "Starting…" rather than App-Connect's own page
+# (libwcp-appconnect, wcp_starting): the dongle takes about 20 s, firmware and access point, before wcpd runs.
+mkdir -p "$R" && echo $$ > "$R/init.pid"
+
+# A new access point name and password in $D/ap.secret.new, read back and checked; 1 if they could not be made (that
+# file is then gone). ap.secret itself is not touched here, so a failure leaves the old ones in place.
+# Only head -c, md5sum and cut: the radio's busybox has no od -A (checked on its own binary).
+new_secret() {
+    umask 077
+    rm -f "$D/ap.secret.new"
+    new_s=$(head -c 16 /dev/urandom | md5sum | cut -c1-8)
+    new_p=$(head -c 16 /dev/urandom | md5sum | cut -c1-32)
+    # Hex only: ap.secret is sourced, so nothing else may get into it.
+    case $new_s$new_p in *[!0-9a-f]*) return 1 ;; esac
+    [ ${#new_s} -eq 8 ] && [ ${#new_p} -eq 32 ] || return 1
+    printf 'WCP_SSID=RCD330-%s\nWCP_PSK=%s\n' "$new_s" "$new_p" > "$D/ap.secret.new" &&
+        [ "$(cat "$D/ap.secret.new")" = "$(printf 'WCP_SSID=RCD330-%s\nWCP_PSK=%s' "$new_s" "$new_p")" ] && return 0
+    rm -f "$D/ap.secret.new" # a full /storage leaves a short file, which must not replace a good one
+    return 1
+}
 
 secret() {
     [ -s "$D/ap.secret" ] && . "$D/ap.secret"
     # A WPA2 passphrase must be 8 to 63 characters; anything else (such as an empty one written by the
     # old od-based version, which the radio's busybox 1.22 cannot run) is replaced.
     if [ ${#WCP_PSK} -lt 8 ] || [ ${#WCP_PSK} -gt 63 ] || [ ${#WCP_SSID} -le 7 ]; then
-        umask 077
-        # Only head -c, md5sum and cut: the radio's busybox has no od -A (checked on its own binary).
-        s=$(head -c 16 /dev/urandom | md5sum | cut -c1-8)
-        p=$(head -c 16 /dev/urandom | md5sum | cut -c1-32)
-        [ ${#s} -eq 8 ] && [ ${#p} -eq 32 ] || fail "could not generate the access point secret"
-        printf 'WCP_SSID=RCD330-%s\nWCP_PSK=%s\n' "$s" "$p" > "$D/ap.secret"
+        new_secret && mv -f "$D/ap.secret.new" "$D/ap.secret" || fail "could not generate the access point secret"
         . "$D/ap.secret"
         log "new access point name $WCP_SSID"
+    fi
+}
+
+# A phone was forgotten (wcpd writes ap.renew): a new access point name and password, so that phone, which still knows
+# the old ones, cannot rejoin. The phones kept get the new ones at their next session: iAP2 and Android Auto's set-up
+# send them over Bluetooth every time. Only at a bring-up, when no session runs.
+# The new ones are made first and then renamed over the old. Deleting the old ones first, and then failing to make new
+# ones, ended the whole main run (review finding L3). A failure now keeps the old ones, and ap.renew, so the next
+# bring-up tries again; this one carries on.
+renew_secret() {
+    [ -e "$D/ap.renew" ] || return 0
+    if new_secret && mv -f "$D/ap.secret.new" "$D/ap.secret"; then
+        . "$D/ap.secret"
+        rm -f "$D/ap.renew"
+        step "a phone was forgotten: new access point name and password ($WCP_SSID)"
+    else
+        rm -f "$D/ap.secret.new"
+        log "a phone was forgotten, but no new access point name and password could be made; the old ones kept, tried again at the next bring-up"
     fi
 }
 
@@ -545,16 +750,32 @@ WCP_IFACE=$WCP_IFACE
 WCP_HCI=$WCP_HCI
 WCP_NAME=$WCP_NAME
 WCP_DISCOVERABLE_SECS=$WCP_DISCOVERABLE_SECS
+WCP_CLUSTER=${WCP_CLUSTER:-1}
+WCP_CLUSTER_NOWPLAYING=${WCP_CLUSTER_NOWPLAYING:-1}
+WCP_ANDROID=${WCP_ANDROID:-0}
+WCP_AA_PORT=${WCP_AA_PORT:-5288}
+WCP_PAIR_AT_START=${WCP_PAIR_AT_START:-0}
 $1
 X
 }
 
+uptime_s() { read -r up _ < /proc/uptime; echo "${up%.*}"; }
+# wcpd, again after each exit: at most WCP_MAX_DAEMON_RESTARTS exits in a row, where a run of at least
+# WCP_DAEMON_STABLE_SECS (tests only; 10 minutes) starts the count again, so only a quick crash loop ends it, not a
+# few crashes spread over a long drive.
 run_wcpd() {
     n=0
     while [ "$n" -lt "$WCP_MAX_DAEMON_RESTARTS" ]; do
+        t=$(uptime_s)
         "$W/bin/wcpd" "$R/ap.env"
+        rc=$?
+        # Its state goes with it: App-Connect and the desay-aa shim believe ui-state, and a stale "connected" left by
+        # a crash refused every other phone. The next wcpd writes it again.
+        rm -f "$R/ui-state" "$R/ui-state.tmp"
+        t=$(( $(uptime_s) - t ))
+        [ "$t" -ge "${WCP_DAEMON_STABLE_SECS:-600}" ] && n=0
         n=$((n + 1))
-        step "wcpd exited ($n)"
+        step "wcpd exited ($n) with status $rc after $t s"
         sleep 5
     done
     fail "wcpd restart limit reached"
@@ -565,7 +786,8 @@ secret
 # Emulator only: /storage/data/wcp/test-mode replaces all radio hardware with a local socket.
 if [ -e "$D/test-mode" ]; then
     log "test mode"
-    write_env "WCP_TEST_SOCKET=$R/fake-rfcomm.sock"
+    write_env "WCP_TEST_SOCKET=$R/fake-rfcomm.sock
+WCP_TEST_AA_SOCKET=$R/fake-aa.sock"
     run_wcpd
     exit 0
 fi
@@ -581,11 +803,15 @@ else
     hotplug_rule_off "turned off"
 fi
 
+# usb_id DIR: "vvvv:pppp" of the USB device in sysfs DIR, in $id. Shell built-ins only: the checks below run every one
+# or two seconds for the whole boot (docs/how-it-works.md, "The helpers and the CPU").
+usb_id() { _v= _d=; { read -r _v < "$1/idVendor"; read -r _d < "$1/idProduct"; } 2>/dev/null; id=$_v:$_d; }
+
 dongle_present() {
     for d in "$USB_SYSFS"/*; do
         [ -r "$d/idVendor" ] || continue
-        id="$(cat "$d/idVendor"):$(cat "$d/idProduct")"
-        case " $WCP_USB_IDS " in *" $id "*) step "dongle $id at ${d##*/}"; return 0 ;; esac
+        usb_id "$d"
+        case " $WCP_USB_IDS " in *" $id "*) step "dongle $id at ${d##*/}"; stage adapter; return 0 ;; esac
     done
     return 1
 }
@@ -596,7 +822,7 @@ dongle_present() {
 eject_virtual_cds() {
     for d in "$USB_SYSFS"/*; do
         [ -r "$d/idVendor" ] || continue
-        id="$(cat "$d/idVendor"):$(cat "$d/idProduct")"
+        usb_id "$d"
         case " $WCP_USB_CDROM_IDS " in *" $id "*) ;; *) continue ;; esac
         k="$R/eject-${d##*/}-$(cat "$d/devnum" 2>/dev/null)"
         [ "$(cat "$k.tries" 2>/dev/null || echo 0)" -lt 3 ] || continue
@@ -615,7 +841,7 @@ eject_virtual_cds() {
 dongle_id() {
     for d in "$USB_SYSFS"/*; do
         [ -r "$d/idVendor" ] || continue
-        id="$(cat "$d/idVendor"):$(cat "$d/idProduct")"
+        usb_id "$d"
         case " $WCP_USB_IDS " in *" $id "*) echo "$id"; return 0 ;; esac
     done
     return 1
@@ -634,23 +860,28 @@ wait_for_dongle() {
         fi
         if [ "$n" -gt "$WCP_USB_WAIT" ]; then
             hotplug_wanted || { log "plug-in turned off; no longer watching for a dongle"; exit 0; }
-            sleep 3
+            sleep 1 # sysfs reads only; every second, so a dongle plugged in later is seen at once
         else
             sleep 1
         fi
     done
 }
 
+PROC_MODULES=${WCP_PROC_MODULES:-/proc/modules}  # tests only
+# Loaded already, by an earlier run this boot (one that stopped after loading them): insmod would fail on it.
+loaded() { grep -q "^$1 " "$PROC_MODULES" 2>/dev/null; }
+
 load_modules() {
+    stage drivers
     [ -x "$D/usb-setup.sh" ] && { log "running usb-setup.sh"; "$D/usb-setup.sh"; }
     modprobe bluetooth || fail "stock bluetooth module did not load"
     modprobe ipv6 2>/dev/null
-    for m in cfg80211 btusb rfcomm; do
+    for m in cfg80211 btusb rfcomm 8821cu; do
+        if loaded "$m"; then log "$m already loaded"; continue; fi
         step "loading $m"
-        insmod "$W/modules/$m.ko" || fail "insmod $m"
+        if [ "$m" = 8821cu ]; then insmod "$W/modules/$m.ko" ifname="$WCP_IFACE" || fail "insmod $m"
+        else insmod "$W/modules/$m.ko" || fail "insmod $m"; fi
     done
-    step "loading 8821cu"
-    insmod "$W/modules/8821cu.ko" ifname="$WCP_IFACE" || fail "insmod 8821cu"
     step "modules loaded"
 }
 
@@ -694,7 +925,6 @@ ap_wait() { # count-before
 
 kill_pidfile() { [ -f "$1" ] && kill "$(cat "$1")" 2>/dev/null; rm -f "$1"; }
 # The radio in standby (car off): libwcp-carplay writes "off" here on PS_USER_OFF and "on" on PS_USER_ON.
-standby() { [ "$(cat "$R/power" 2>/dev/null)" = off ]; }
 
 # Stop what belongs to one plug-in of the dongle: wcpd (and its restart loop), the access point and DHCP.
 # The modules, SSH and the card watcher stay. Safe to call when nothing is running.
@@ -703,7 +933,7 @@ teardown() {
     for p in $(pidof wcpd); do kill "$p" 2>/dev/null; done
     kill_pidfile "$R/hostapd.pid"
     kill_pidfile "$R/udhcpd.pid"
-    rm -f "$R/ui-state" # App-Connect falls back to the dongle's own name until wcpd is back
+    rm -f "$R/ui-state" "$R/stage" # App-Connect falls back to the dongle's own name until wcpd is back
     sleep 1
     for p in $(pidof wcpd); do kill -9 "$p" 2>/dev/null; done
 }
@@ -718,18 +948,25 @@ bring_up() {
         sleep 1
     done
 
+    renew_secret
+    stage bluetooth
     step "sending Bluetooth firmware"
     rtk-btfw "$WCP_HCI" "$W/firmware/rtl8821c_fw.bin" "$W/firmware/rtl8821c_config.bin" ||
         { log "Bluetooth firmware failed"; return 1; }
+    # Each step logged with its time: one of them, or one of wcpd's first, sometimes waits out the kernel's 10 s HCI
+    # timeout (the car, 2026-12-12), and the log should say which.
+    log "Bluetooth firmware sent"
     # rtk-btfw powers the adapter up first, so the kernel configured it on the ROM firmware (ACL MTU 820) and
     # the patch then left that configuration stale: iPhones read the service records and never paired. Down
     # and up makes the kernel reset and configure it again on the patched firmware (ACL MTU 1021), as Linux's
     # own btrtl does by loading the patch before setup. The patch stays in the chip until it loses power.
     hciconfig "$WCP_HCI" down
+    log "Bluetooth down for the reset"
     hciconfig "$WCP_HCI" up || { log "hciconfig up failed"; return 1; }
     step "Bluetooth configured: $(hciconfig "$WCP_HCI" | sed -n 's/.*\(ACL MTU: [0-9:]*\).*/\1/p')"
     step "Bluetooth up"
 
+    stage wifi
     iw reg set "$WCP_COUNTRY"
     COUNTRY=$WCP_COUNTRY crda 2>/dev/null
     ip link set "$WCP_IFACE" up || { log "interface up failed"; return 1; }
@@ -753,17 +990,20 @@ bring_up() {
     [ -n "$started" ] || { log "access point did not start"; return 1; }
     step "access point up ($started) on channel $WCP_CHANNEL"
 
+    # Every address of .10-.20: up to eight phones, a laptop for SSH, and spares (5 was fewer than the phones the
+    # radio remembers). One-hour leases instead of udhcpd's ten days, so a phone that left frees its address.
     P=${WCP_IP%.*}
     cat > "$R/udhcpd.conf" <<X
 start $P.10
 end $P.20
-max_leases 5
+max_leases 11
 interface $WCP_IFACE
 lease_file $R/udhcpd.leases
 auto_time 10
 pidfile $R/udhcpd.pid
 opt subnet 255.255.255.0
 opt router $WCP_IP
+opt lease 3600
 X
     : > "$R/udhcpd.leases"
     udhcpd "$R/udhcpd.conf" || { log "udhcpd failed"; return 1; }
@@ -783,6 +1023,7 @@ while :; do
         # Optional hook once SSH is up (it returns at once; anything long-running it starts itself).
         [ -n "$ssh_wanted" ] && { ssh_start; ssh_wanted=; [ -f "$W/hooks/ssh-up" ] && /bin/sh "$W/hooks/ssh-up"; mirror_start; }
         write_env ""
+        stage phones
         ( run_wcpd ) </dev/null &
         echo $! > "$R/wcpd-loop.pid"
         while :; do
@@ -820,10 +1061,14 @@ while :; do
     fi
     hotplug_wanted || { log "plug-in turned off; not waiting for the dongle to come back"; exit 0; }
     log "waiting for the dongle to be plugged in again"
-    until dongle_id >/dev/null; do
+    # Plugged in again during standby (car off): brought up when the radio is on, as at the end of a standby, rather
+    # than an access point and Bluetooth for nobody until the grace time ran out.
+    said=
+    until dongle_id >/dev/null && ! standby; do
         [ -n "$WCP_USB_CDROM_IDS" ] && eject_virtual_cds
         hotplug_wanted || { log "plug-in turned off; no longer watching for a dongle"; exit 0; }
-        sleep 2
+        [ -z "$said" ] && dongle_id >/dev/null && { said=1; log "dongle plugged in during standby; brought up when the radio is on"; }
+        sleep 1
     done
     dongle_present # logs which one
 done

@@ -19,20 +19,34 @@
  *    like the radio's FM/AM band pop-up: one row per phone and "Add phone". A row sends "select <addr>" or
  *    "pair" to wcpd on /tmp/run/wcp/ui.sock. A phone's row ends in a cross: a first tap asks "Forget this
  *    phone?" on the row, a second within DEL_ARM_SECS sends "forget <addr>".
+ * 5. The Phones screen (desay-aa, phones_screen.c): with the dongle in, App-Connect's single-device page is replaced
+ *    by a tile per phone, a Pair screen, forget mode, dialogs and Info pages; the Phones button and pop-up (3) are then
+ *    not used. WCP_UI_SCREEN=0 turns it off. What it shows and does is decided in ps_model.c, which has no Kanzi in it
+ *    and is tested on its own (tests/c/run.sh); phones_screen.c draws that. Its spinner is the radio's own
+ *    (Mat_BT_Loading_An, read out of the Bluetooth app's kzb at run time) in the radio's accent colour, which
+ *    SVPAppFw_GUI_View::OnUpdateAmbientColour (filled by symbol) hands over. Its dialogs are system tips, as
+ *    App-Connect's own are (libtip.so's SVPTipClient; the toptip app draws them over the status bar), their events
+ *    taken from SVPTipClient::OnTipDlgEvent and hard keys from SVPTipClient::OnHKEvent (both filled by symbol); with
+ *    WCP_UI_TIPS=0, or no tips to be had, they are drawn in App-Connect's scene instead.
  *
- * Everything that uses an appconnect address is checked against that build's instruction words first; on any
- * difference only the name (1) stays on, and nothing in appconnect's code or memory is written.
+ * Everything that uses an appconnect address is checked against that build's instruction words first, and Kanzi's and
+ * the app framework's functions are looked up once (kz_resolve); on any difference, or a function missing, only the
+ * name (1) stays on, and nothing in appconnect's code or memory is written.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -40,17 +54,19 @@
 #define RUN_DIR "/tmp/run/wcp"
 #define UI_STATE RUN_DIR "/ui-state"
 #define UI_SOCK RUN_DIR "/ui.sock"
+#define INIT_PID RUN_DIR "/init.pid"                    /* wcp-init's own run, bringing the dongle up */
+#define STAGE RUN_DIR "/stage"                          /* its step now: adapter, drivers, bluetooth, wifi, phones */
+#define POWER RUN_DIR "/power"                          /* "off" in standby (libwcp-carplay): shown as the step "standby" */
 #define LOG_PATH "/storage/data/wcp/appconnect.log" /* capped by wcp-init */
 #define FAILS_PATH "/storage/data/wcp/appconnect-fails" /* the wrapper's count of starts whose UI never ran */
-#define PHONES_PATH "/storage/data/wcp/phones"         /* wcpd's paired phones: addr, order, wifi, name */
+#define PHONES_PATH "/storage/data/wcp/phones"         /* wcpd's paired phones: addr, order, wifi, name[, kind] */
 #define FAKE_PATH "/storage/data/wcp/appconnect-fake"  /* emulator test: the current device is taken as the dongle */
 #define WCP_EVT 0x5701                              /* not used by appconnect or the app framework */
 #define WCP_KICK 0x5702                             /* ours too: kick_buttons */
 #define WCP_DISARM 0x5703                           /* ours too: a cross's "Forget ...?" timed out */
 #define DEL_ARM_SECS 5
 #define EVT_ANDROID_CONNECTED 0x15                  /* CAppconnectMainDlg::OnEvent: reloads the name */
-#define MAX_PHONES 8
-#define MAX_ROWS (MAX_PHONES + 1)
+#define UI_MAX 16384 /* ui-state read whole up to this; eight phones with 64-byte names and every line come to about 1 KB */
 #define PREFAB_BUTTON "kzb://VW_MP2017/Prefabs/Btn_AppConnect_Close_Connection_Prefab"
 #define TOP "Scene/Allobject" /* the bar's parent, same coordinates (the bar is at its origin) */
 #define BAR TOP "/UMP_AppConnect_Node"
@@ -94,14 +110,13 @@ static void wlog(const char *fmt, ...) {
     }
 }
 
-/* ---- ui-state, as written by wcpd (src/wcp/src/phones.rs, ui_state) ---- */
+/* ---- ui-state, as written by wcpd (src/wcp/src/phones.rs; src/wcp/fixtures/README.md) ----
+ * Read by the Phones screen's model (struct ui, parse_ui, parse_registry, copy_field, copy_name), included here so
+ * nothing of it is exported from this library (PS_API). */
+#define PS_API static
+#include "ps_model.c"
+#define MAX_ROWS (MAX_PHONES + 1)
 
-struct phone { char addr[18]; int active; char name[72]; };
-struct ui {
-    int valid;
-    char state[16], name[72], last[72];
-    int n; struct phone p[MAX_PHONES];
-};
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct ui ui; /* under lock */
 static char dongle_names[128] = "Realtek"; /* USB manufacturer strings of supported dongles, '|' separated */
@@ -110,51 +125,41 @@ static volatile int carplay_wireless;      /* appconnect shows an Apple device t
 static int addresses_ok;
 static const char *label_phones = "Phones", *label_add = "+ Add phone", *label_forget = "Forget this phone?";
 
-static void copy_field(char *dst, size_t n, const char *src) { snprintf(dst, n, "%s", src); }
-
-static void parse_ui(const char *text, struct ui *u) {
-    const char *l = text;
-    memset(u, 0, sizeof *u);
-    u->valid = 1;
-    while (*l) {
-        const char *e = strchr(l, '\n'); size_t len = e ? (size_t)(e - l) : strlen(l); char line[160];
-        if (len >= sizeof line) len = sizeof line - 1;
-        memcpy(line, l, len); line[len] = 0;
-        if (!strncmp(line, "state=", 6)) copy_field(u->state, sizeof u->state, line + 6);
-        else if (!strncmp(line, "name=", 5)) copy_field(u->name, sizeof u->name, line + 5);
-        else if (!strncmp(line, "last=", 5)) copy_field(u->last, sizeof u->last, line + 5);
-        else if (!strncmp(line, "phone=", 6) && u->n < MAX_PHONES) {
-            char *a = line + 6, *b = strchr(a, '|'), *c = b ? strchr(b + 1, '|') : NULL;
-            if (c && b - a == 17) {
-                struct phone *p = &u->p[u->n++];
-                memcpy(p->addr, a, 17); p->addr[17] = 0;
-                p->active = b[1] == '1';
-                copy_field(p->name, sizeof p->name, c + 1);
-            }
-        }
-        if (!e) break;
-        l = e + 1;
-    }
+/* Is wcp-init's own run (not the stock fallback) bringing the dongle up? Its pid in INIT_PID, still alive. */
+static int wcp_starting(void) {
+    char b[24]; long pid; size_t n; FILE *f = fopen(INIT_PID, "r");
+    if (!f) return 0;
+    n = fread(b, 1, sizeof b - 1, f);
+    fclose(f);
+    b[n] = 0;
+    pid = strtol(b, NULL, 10);
+    return pid > 1 && kill((pid_t)pid, 0) == 0;
 }
 
 static const char *label_idle = "CarPlay";
 static char reg_last[72]; /* the most recently used phone in PHONES_PATH, for before wcpd writes ui-state */
 static int fake;          /* FAKE_PATH existed at start */
 
-/* The last phone's name from wcpd's own list: lines "addr<TAB>order<TAB>wifi<TAB>name", the highest order last used. */
-static void read_registry(void) {
-    char line[160], best[72] = ""; unsigned long top = 0; FILE *f = fopen(PHONES_PATH, "r");
-    if (!f) return;
-    while (fgets(line, sizeof line, f)) {
-        char *o = strchr(line, '\t'), *w = o ? strchr(o + 1, '\t') : NULL, *n = w ? strchr(w + 1, '\t') : NULL;
-        unsigned long order;
-        if (!n) continue;
-        order = strtoul(o + 1, NULL, 10);
-        n[strcspn(n, "\r\n")] = 0;
-        if (n[1] && order >= top) { top = order; copy_field(best, sizeof best, n + 1); }
-    }
+/* A file's text into buf, whole up to size - 1 bytes; *more is set when there was more than that. Its length, or -1
+ * when it cannot be opened. */
+static long read_text(const char *path, char *buf, size_t size, int *more) {
+    FILE *f = fopen(path, "r"); size_t n = 0, r;
+    if (more) *more = 0;
+    buf[0] = 0;
+    if (!f) return -1;
+    while (n < size - 1 && (r = fread(buf + n, 1, size - 1 - n, f)) > 0) n += r;
+    if (more && n == size - 1 && fgetc(f) != EOF) *more = 1;
     fclose(f);
-    pthread_mutex_lock(&lock); copy_field(reg_last, sizeof reg_last, best); pthread_mutex_unlock(&lock);
+    buf[n] = 0;
+    return (long)n;
+}
+
+/* The last phone's name from wcpd's own list (parse_registry puts the most recently used first). */
+static void read_registry(void) {
+    char text[4096]; struct ui u;
+    if (read_text(PHONES_PATH, text, sizeof text, NULL) < 0) return;
+    parse_registry(text, &u);
+    pthread_mutex_lock(&lock); copy_field(reg_last, sizeof reg_last, u.n ? u.p[0].name : ""); pthread_mutex_unlock(&lock);
 }
 
 /* The name to show for the dongle: the phone in use, else the last one, else WCP_UI_IDLE ("CarPlay": no phone
@@ -164,6 +169,17 @@ static const char *shown_name(void) {
     if (ui.valid && ui.last[0]) return ui.last;
     if (reg_last[0]) return reg_last; /* wcpd not running yet (or any more): the phone used last */
     return label_idle;
+}
+
+/* A name logged once per change: App-Connect asks for the name each time it redraws its page, and every answer was
+ * logged (22 times a boot on the car, 2026-12-16), saying nothing new. `last` keeps what was logged, under lock. */
+static int name_changed(char *last, size_t size, const char *now) {
+    int changed;
+    pthread_mutex_lock(&lock);
+    changed = strcmp(last, now) != 0;
+    if (changed) copy_field(last, size, now);
+    pthread_mutex_unlock(&lock);
+    return changed;
 }
 
 static int is_dongle_name(const char *s) {
@@ -180,6 +196,13 @@ static int is_dongle_name(const char *s) {
 
 /* ---- 1. the name ---- */
 
+/* An empty std::string made in `ret`: what the caller gets when the function a hook stands in front of is not there
+ * (another build of its library), rather than a call through NULL. */
+static void empty_string(void *ret) {
+    void (*make)(void *) = (void (*)(void *))dlsym(RTLD_DEFAULT, "_ZNSsC1Ev");
+    if (make) make(ret);
+}
+
 /* std::string SVPConnectionService_Client::Get_Phone_Name(): the string is returned through r0, this in r1. */
 void _ZN27SVPConnectionService_Client14Get_Phone_NameEv(void *ret, void *self) {
     static void (*real)(void *, void *);
@@ -187,6 +210,7 @@ void _ZN27SVPConnectionService_Client14Get_Phone_NameEv(void *ret, void *self) {
     const char *got, *name; char copy[72];
     if (!real) real = (void (*)(void *, void *))dlsym(RTLD_NEXT, "_ZN27SVPConnectionService_Client14Get_Phone_NameEv");
     if (!assign) assign = (void *(*)(void *, const char *, size_t))dlsym(RTLD_DEFAULT, "_ZNSs6assignEPKcj");
+    if (!real) { empty_string(ret); return; } /* stock: no name */
     real(ret, self);
     got = *(const char **)ret; /* libstdc++'s reference-counted std::string: a pointer to the characters */
     if (fake && got && !is_dongle_name(got)) wlog("fake: device \"%s\" taken as the dongle", got);
@@ -201,8 +225,9 @@ void _ZN27SVPConnectionService_Client14Get_Phone_NameEv(void *ret, void *self) {
     copy_field(copy, sizeof copy, name ? name : "");
     pthread_mutex_unlock(&lock);
     if (copy[0] && assign) {
+        static char logged[72];
         assign(ret, copy, strlen(copy));
-        wlog("name \"%s\" shown for the dongle", copy);
+        if (name_changed(logged, sizeof logged, copy)) wlog("name \"%s\" shown for the dongle", copy);
     }
 }
 
@@ -217,6 +242,7 @@ void _ZN17SVPCarPlay_Client20GetCarplayDeviceNameEv(void *ret, void *self) {
     const char *got, *name; char copy[72]; int valid;
     if (!real) real = (void (*)(void *, void *))dlsym(RTLD_NEXT, "_ZN17SVPCarPlay_Client20GetCarplayDeviceNameEv");
     if (!assign) assign = (void *(*)(void *, const char *, size_t))dlsym(RTLD_DEFAULT, "_ZNSs6assignEPKcj");
+    if (!real) { empty_string(ret); return; } /* stock: no name ("Apple iPhone") */
     real(ret, self);
     got = *(const char **)ret;
     if (got && got[0]) {
@@ -232,7 +258,10 @@ void _ZN17SVPCarPlay_Client20GetCarplayDeviceNameEv(void *ret, void *self) {
     if (!valid || !copy[0] || !assign) return; /* wcpd not running: stock ("Apple iPhone") */
     carplay_wireless = 1;
     assign(ret, copy, strlen(copy));
-    wlog("name \"%s\" shown for the wireless CarPlay device", copy);
+    {
+        static char logged[72];
+        if (name_changed(logged, sizeof logged, copy)) wlog("name \"%s\" shown for the wireless CarPlay device", copy);
+    }
 }
 
 /* ---- 4. no USB power cycle for the dongle ----
@@ -245,7 +274,9 @@ void _ZN17SVPCarPlay_Client20GetCarplayDeviceNameEv(void *ret, void *self) {
  * dongle (WCP_USB_IDS) is on the port, both calls are skipped; anything else on the port is reset as stock.
  * Both are vtable slots (0x68, 0x64) that libconnection.so fills by symbol, as Get_Phone_Name above. */
 static char usb_ids[256] = "0bda:c820 0bda:c821 0bda:c82a 0bda:c82b 0bda:c811 0bda:b820 0bda:b82b 0bda:8811";
-static int dongle_on_port(void) {
+static char cd_ids[64] = "0bda:1a2b"; /* WCP_USB_CDROM_IDS: the driver disk a dongle shows first, before its Wi-Fi */
+static volatile int dongle_usb;       /* a dongle (or its driver disk) is on the port: watch() */
+static int usb_present(const char *ids) {
     char path[96], v[8], p[8], id[16]; int i, found = 0; FILE *f;
     for (i = 0; i < 64 && !found; i++) { /* /sys/bus/usb/devices/<bus>-<port>: the devices on the radio's ports */
         int bus = 1 + i / 16, port = 1 + i % 16;
@@ -257,10 +288,12 @@ static int dongle_on_port(void) {
         p[0] = 0; if (!fgets(p, sizeof p, f)) p[0] = 0; fclose(f);
         v[strcspn(v, "\n")] = 0; p[strcspn(p, "\n")] = 0;
         snprintf(id, sizeof id, "%s:%s", v, p);
-        if (v[0] && p[0] && strstr(usb_ids, id)) found = 1;
+        if (v[0] && p[0] && strstr(ids, id)) found = 1;
     }
     return found;
 }
+static int dongle_on_port(void) { return usb_present(usb_ids); }
+static int dongle_plugged(void) { char both[320]; snprintf(both, sizeof both, "%s %s", usb_ids, cd_ids); return usb_present(both); }
 #define E522_DISABLE "_ZN27SVPConnectionService_Client15E522DisableSyncEv"
 #define E522_ENABLE "_ZN27SVPConnectionService_Client14E522EnableSyncEv"
 static volatile int e522_skipped;
@@ -293,16 +326,104 @@ static char confirm_addr[18];                      /* the phone whose row asks "
 static struct timespec confirm_at;
 static int popup_open, row_count;
 
-static void *sym(const char *n) { return dlsym(RTLD_DEFAULT, n); }
+/* Kanzi's (libUICore-kanzi, libGeneralCtrls-kanzi), libstdc++'s and the app framework's entry points, looked up once
+ * (kz_resolve) instead of on every call: the spinner alone made dozens of lookups a frame. Without any one that is
+ * not marked optional, the Phones button, its pop-up and the Phones screen stay off, as when appconnect's own
+ * addresses differ (check_addresses); the name (1) does not use them. */
+struct kz_api {
+    char *node_vt, *button_vt, *text_vt; /* vtables: SkObjectNodePrivate, SkButtonPtr, SkStaticTextCtrlPtr */
+    void **pt_hit, **pt_width, **pt_height; /* property types (globals Kanzi fills when it starts: read when used) */
+    void *(*from_path)(void *, const char *);
+    void *(*from_prefab)(const char *, const char *);
+    void (*get_matrix)(float *, void *);
+    int (*set_matrix)(void *, const float *);
+    int (*set_bool)(void *, void *, int);
+    int (*set_float)(void *, void *, float);
+    int (*get_float)(void *, void *, float *);
+    int (*actual_size)(void *, float *);
+    int (*add_res_id)(void *, const char *, const char *);
+    int (*remove_res_id)(void *, const char *);
+    void *(*domain_of)(void *);
+    void *(*rm_of)(void *);
+    void *(*memory_of)(void *);
+    int (*image_load)(void *, const char *, void **);
+    int (*texture_from_image)(void *, const char *, void *, int, int, float, void **);
+    void *(*texture_to_res)(void *);
+    int (*rm_add)(void *, const char *, void *);
+    unsigned char *(*image_data)(void *);
+    unsigned (*image_width)(void *), (*image_height)(void *);
+    int (*image_format)(void *);
+    unsigned (*image_bpp)(int);
+    void (*button_create)(void *, void *);
+    void (*text_create)(void *, void *);
+    float (*text_width)(void *, void *);
+    void (*str_new)(void *, const char *, const void *);
+    void (*str_del)(void *);
+    void *(*get_ws)(void);
+    int (*get_accent)(unsigned *);
+    unsigned (*child_count)(void *);         /* KzuObjectNode children, by index, and names (phones_screen.c ps_no_glow) */
+    void *(*child_at)(void *, unsigned);
+    const char *(*node_name)(void *);
+    int (*set_visible)(void *, int);
+    int (*is_visible)(void *);
+    int (*set_text_color)(void *, const float *, int); /* SkObjectNodePrivate::SetTextColor(SkColorRGBA: 4 floats, mode) */
+};
+static struct kz_api kz;
+static int kz_ok; /* every entry point that is not optional found */
+#define KZ(field, name, optional) { name, offsetof(struct kz_api, field), optional }
+static const struct { const char *name; size_t off; int optional; } kz_names[] = {
+    KZ(node_vt, "_ZTV19SkObjectNodePrivate", 0), KZ(button_vt, "_ZTV11SkButtonPtr", 0),
+    KZ(text_vt, "_ZTV19SkStaticTextCtrlPtr", 0),
+    KZ(pt_hit, "KZU_PROPERTY_TYPE_HIT_TESTABLE_CONTAINER", 0), KZ(pt_width, "KZU_PROPERTY_TYPE_LAYOUT_WIDTH", 0),
+    KZ(pt_height, "KZU_PROPERTY_TYPE_LAYOUT_HEIGHT", 0),
+    KZ(from_path, "_ZN15SkObjectNodePtr16InstanceFromPathEP13ISkObjectNodePKc", 0),
+    KZ(from_prefab, "_ZN15SkObjectNodePtr26InstanceFromPrefabTemplateEPKcS1_", 0),
+    KZ(get_matrix, "kzuObjectNodeGetTransformation", 0), KZ(set_matrix, "kzuObjectNodeSetTransformation", 0),
+    KZ(set_bool, "kzuObjectNodeSetBoolProperty", 0), KZ(set_float, "kzuObjectNodeSetFloatProperty", 0),
+    KZ(get_float, "kzuObjectNodeGetFloatProperty", 0),
+    KZ(actual_size, "kzuObjectNodeGetActualSize", 1), /* without it the press glow's ends keep the prefab's width */
+    KZ(add_res_id, "kzuObjectNodeAddResource", 0), KZ(remove_res_id, "kzuObjectNodeRemoveResource", 0),
+    KZ(domain_of, "kzuObjectNodeGetUIDomain", 0), KZ(rm_of, "kzuUIDomainGetResourceManager", 0),
+    KZ(memory_of, "kzcMemoryGetManager", 0), KZ(image_load, "kzcImageLoadFile", 0),
+    KZ(texture_from_image, "kzuImageTextureCreateFromImage", 0), KZ(texture_to_res, "kzuImageTextureToResource", 0),
+    KZ(rm_add, "kzuResourceManagerAddResource", 0),
+    /* without these five the spinner keeps the colour it was drawn in */
+    KZ(image_data, "kzcImageGetData", 1), KZ(image_width, "kzcImageGetWidth", 1), KZ(image_height, "kzcImageGetHeight", 1),
+    KZ(image_format, "kzcImageGetDataFormat", 1), KZ(image_bpp, "kzcImageGetBytesPerPixelFromFormat", 1),
+    KZ(button_create, "_ZN11SkButtonPtr28CreateInstanceFromObjectNodeEP13ISkObjectNode", 0),
+    KZ(text_create, "_ZN19SkStaticTextCtrlPtr28CreateInstanceFromObjectNodeEP13ISkObjectNode", 0),
+    KZ(text_width, "_ZNK20SkStaticTextCtrlBase12GetTextWidthESs", 0),
+    KZ(str_new, "_ZNSsC1EPKcRKSaIcE", 0), KZ(str_del, "_ZNSsD1Ev", 0),
+    KZ(get_ws, "_ZN9ISVPAppFw5GetWSEv", 0),
+    KZ(get_accent, "_Z20SVP_GetAmbientColourRj", 1), /* without it the accent is amber until the framework says */
+    /* without these the prefab's press glow shows on the Phones screen's tiles and buttons, as before */
+    KZ(child_count, "kzuObjectNodeGetChildCount", 1), KZ(child_at, "kzuObjectNodeGetChildAtIndex", 1),
+    KZ(node_name, "kzuObjectNodeGetName", 1), KZ(set_visible, "kzuObjectNodeSetVisible", 1),
+    KZ(is_visible, "kzuObjectNodeIsVisible", 1),
+    /* without it the phone list's names stay white on the stock list's grey bars: the list is drawn in our style */
+    KZ(set_text_color, "_ZN19SkObjectNodePrivate12SetTextColorERK11SkColorRGBA17SkPropertySetMode", 1),
+};
+/* Fills what is still missing (a library may come later than this one's constructor); 1 when nothing required is. */
+static int kz_resolve(int log_missing) {
+    size_t i; int ok = 1;
+    for (i = 0; i < sizeof kz_names / sizeof kz_names[0]; i++) {
+        void *have, *p;
+        memcpy(&have, (char *)&kz + kz_names[i].off, sizeof have);
+        if (have) continue;
+        if ((p = dlsym(RTLD_DEFAULT, kz_names[i].name))) memcpy((char *)&kz + kz_names[i].off, &p, sizeof p);
+        else {
+            if (!kz_names[i].optional) ok = 0;
+            if (log_missing) wlog("missing%s: %s", kz_names[i].optional ? " (optional)" : "", kz_names[i].name);
+        }
+    }
+    return kz_ok = ok;
+}
 
 static int node_ok(void *n) {
-    static void *vt;
-    if (!vt) { char *v = sym("_ZTV19SkObjectNodePrivate"); vt = v ? v + 8 : NULL; }
-    return n && vt && *(void **)n == vt && !((int (*)(void *))VF(n, N_IS_NULL))(n);
+    return n && kz.node_vt && *(void **)n == kz.node_vt + 8 && !((int (*)(void *))VF(n, N_IS_NULL))(n);
 }
 static void *find(void *from, const char *path) {
-    void *(*f)(void *, const char *) = sym("_ZN15SkObjectNodePtr16InstanceFromPathEP13ISkObjectNodePKc");
-    void *n = f && from ? f(from, path) : NULL;
+    void *n = kz.from_path && from ? kz.from_path(from, path) : NULL;
     return node_ok(n) ? n : NULL;
 }
 static void show(void *n, int on) { if (node_ok(n)) ((void (*)(void *, int))VF(n, N_SHOW))(n, on); }
@@ -310,14 +431,12 @@ static int shown(void *n) { return node_ok(n) && ((int (*)(void *))VF(n, N_IS_SH
 static void set_text(void *n, const char *t) { if (node_ok(n)) ((void (*)(void *, const char *, int))VF(n, N_SET_TEXT))(n, t, 0); }
 
 static int get_matrix(void *n, float m[16]) {
-    void (*get)(float *, void *) = sym("kzuObjectNodeGetTransformation");
-    if (!get || !node_ok(n)) return -1;
-    get(m, *(void **)((char *)n + N_KZU));
+    if (!kz.get_matrix || !node_ok(n)) return -1;
+    kz.get_matrix(m, *(void **)((char *)n + N_KZU));
     return 0;
 }
 static void set_matrix(void *n, const float m[16]) {
-    int (*set)(void *, const float *) = sym("kzuObjectNodeSetTransformation");
-    if (set && node_ok(n)) set(*(void **)((char *)n + N_KZU), m);
+    if (kz.set_matrix && node_ok(n)) kz.set_matrix(*(void **)((char *)n + N_KZU), m);
 }
 
 /* ---- What the kzb's prefab placeholder gives the stock button, and a prefab instance lacks (docs/how-it-works.md) ----
@@ -327,21 +446,24 @@ static void set_matrix(void *n, const float m[16]) {
  * Kanzi 2.8 calls (libUICore-kanzi, checked in Ghidra): all return a kzsError, 0 = ok. */
 #define ICON_DIR "/svp/wcp/res"
 static void *kzu(void *n) { return node_ok(n) ? *(void **)((char *)n + N_KZU) : NULL; }
-static void *ptype_global(const char *name) { void **p = sym(name); return p ? *p : NULL; }
+static void *ptype(void **global) { return global ? *global : NULL; }
 
 /* HitTestableContainer on, and a layout size: the stock button's (`like`), else w x h units when given. */
 static void make_tappable(void *n, void *like, float w, float h) {
-    int (*set_bool)(void *, void *, int) = sym("kzuObjectNodeSetBoolProperty");
-    int (*set_float)(void *, void *, float) = sym("kzuObjectNodeSetFloatProperty");
-    int (*get_float)(void *, void *, float *) = sym("kzuObjectNodeGetFloatProperty");
-    void *k = kzu(n), *kl = kzu(like), *htc = ptype_global("KZU_PROPERTY_TYPE_HIT_TESTABLE_CONTAINER");
-    void *lw = ptype_global("KZU_PROPERTY_TYPE_LAYOUT_WIDTH"), *lh = ptype_global("KZU_PROPERTY_TYPE_LAYOUT_HEIGHT");
+    void *k = kzu(n), *kl = kzu(like), *htc = ptype(kz.pt_hit), *lw = ptype(kz.pt_width), *lh = ptype(kz.pt_height);
     int r;
-    if (!k || !set_bool || !set_float || !get_float || !htc || !lw || !lh) { wlog("tappable: Kanzi missing"); return; }
-    r = set_bool(k, htc, 1);
-    if (kl && !(get_float(kl, lw, &w) && get_float(kl, lh, &h))) w = h = 0;
-    if (w > 0 && h > 0) { set_float(k, lw, w); set_float(k, lh, h); }
-    wlog("tappable %p: hit-test %d, layout %.2f x %.2f", n, r, w, h);
+    if (!k || !kz_ok || !htc || !lw || !lh) { wlog("tappable: Kanzi missing"); return; }
+    r = kz.set_bool(k, htc, 1);
+    if (kl && !(kz.get_float(kl, lw, &w) && kz.get_float(kl, lh, &h))) w = h = 0;
+    if (w > 0 && h > 0) { kz.set_float(k, lw, w); kz.set_float(k, lh, h); }
+    /* Each of the dozens of nodes made each time App-Connect's page comes back logged a line here: now a failure (of the
+     * hit-test or of the layout), and the first node of the process, as a sample. */
+    {
+        static int sampled;
+        int bad = r || (kl && !(w > 0 && h > 0)); /* no hit-test, or the stock button's layout not read */
+        if (bad || !sampled) wlog("tappable %p: hit-test %d, layout %.2f x %.2f%s", n, r, w, h, bad ? "" : " (the first; others only when they fail)");
+        sampled = 1;
+    }
 }
 
 /* Our textures in App-Connect's resource manager, made once from PNGs in /svp/wcp/res: the radio's station-list
@@ -360,38 +482,46 @@ static const char *const textures[][2] = {
 static const char *const del_textures[][2] = {
     { "wcp-del-N.png", URL("WCP_Del-N") }, { "wcp-del-P.png", URL("WCP_Del-P") },
 };
-static int tex_state, del_tex;
-static int add_texture(void *rm, const char *file, const char *url) {
-    void *(*mm_of)(void *) = sym("kzcMemoryGetManager");
-    int (*load)(void *, const char *, void **) = sym("kzcImageLoadFile");
-    int (*create)(void *, const char *, void *, int, int, float, void **) = sym("kzuImageTextureCreateFromImage");
-    void *(*to_res)(void *) = sym("kzuImageTextureToResource");
-    int (*add)(void *, const char *, void *) = sym("kzuResourceManagerAddResource");
-    void *img = NULL, *tex = NULL, *res; int r; char path[96];
-    snprintf(path, sizeof path, "%s/%s", ICON_DIR, file);
-    if (!mm_of || !load || !create || !to_res || !add) { wlog("texture: Kanzi functions missing"); return -1; }
+/* The CarPlay and Android Auto marks on the Phones screen's tiles (tools/popup_art.py), optional too: without them,
+ * no marks. */
+static const char *const kind_textures[][2] = {
+    { "wcp-kind-cp.png", URL("WCP_Kind_CP") }, { "wcp-kind-aa.png", URL("WCP_Kind_AA") },
+};
+static int tex_state, del_tex, kind_tex;
+static void ps_load_textures(void *rm); /* phones_screen.c */
+static int add_texture_path(void *rm, const char *path, const char *url) {
+    void *img = NULL, *tex = NULL, *res; int r;
+    if (!kz_ok) { wlog("texture: Kanzi functions missing"); return -1; }
     if (access(path, R_OK)) { wlog("texture: %s missing", path); return -1; }
-    if ((r = load(mm_of(rm), path, &img)) || !img) { wlog("texture: loading %s failed (%d)", path, r); return -1; }
+    if ((r = kz.image_load(kz.memory_of(rm), path, &img)) || !img) { wlog("texture: loading %s failed (%d)", path, r); return -1; }
     /* KZU_TEXTURE_FILTER_BILINEAR 1, KZU_TEXTURE_WRAP_CLAMP 1, anisotropy 1 */
-    if ((r = create(rm, url + strlen("kzb://vw_mp2017/"), img, 1, 1, 1.0f, &tex)) || !tex) {
+    if ((r = kz.texture_from_image(rm, url + strlen("kzb://vw_mp2017/"), img, 1, 1, 1.0f, &tex)) || !tex) {
         wlog("texture: from %s failed (%d)", path, r); return -1;
     }
-    if (!(res = to_res(tex)) || (r = add(rm, url, res))) { wlog("texture: adding %s failed (%d)", url, r); return -1; }
+    if (!(res = kz.texture_to_res(tex)) || (r = kz.rm_add(rm, url, res))) { wlog("texture: adding %s failed (%d)", url, r); return -1; }
     return 0;
 }
+static int add_texture(void *rm, const char *file, const char *url) {
+    char path[96];
+    snprintf(path, sizeof path, "%s/%s", ICON_DIR, file);
+    return add_texture_path(rm, path, url);
+}
 static int textures_ready(void *n) {
-    void *(*domain_of)(void *) = sym("kzuObjectNodeGetUIDomain");
-    void *(*rm_of)(void *) = sym("kzuUIDomainGetResourceManager");
     void *domain, *rm; size_t i;
     if (tex_state) return tex_state > 0;
-    if (!kzu(n) || !domain_of || !rm_of || !(domain = domain_of(kzu(n))) || !(rm = rm_of(domain))) return 0;
+    if (!kzu(n) || !kz_ok || !(domain = kz.domain_of(kzu(n))) || !(rm = kz.rm_of(domain))) return 0;
     tex_state = 1;
     for (i = 0; i < sizeof textures / sizeof textures[0] && tex_state > 0; i++)
         if (add_texture(rm, textures[i][0], textures[i][1])) tex_state = -1;
     del_tex = tex_state > 0 ? 1 : -1;
     for (i = 0; i < sizeof del_textures / sizeof del_textures[0] && del_tex > 0; i++)
         if (add_texture(rm, del_textures[i][0], del_textures[i][1])) del_tex = -1;
+    kind_tex = tex_state > 0 ? 1 : -1;
+    for (i = 0; i < sizeof kind_textures / sizeof kind_textures[0] && kind_tex > 0; i++)
+        if (add_texture(rm, kind_textures[i][0], kind_textures[i][1])) kind_tex = -1;
+    if (tex_state > 0) ps_load_textures(rm);
     if (tex_state > 0 && del_tex < 0) wlog("textures: no cross; phones cannot be forgotten here");
+    if (tex_state > 0 && kind_tex < 0) wlog("textures: no CarPlay / Android Auto marks");
     wlog("textures: %s", tex_state > 0 ? "icon and pop-up made" : "none; Phones stays text only, no pop-up");
     return tex_state > 0;
 }
@@ -399,31 +529,67 @@ static int textures_ready(void *n) {
  * ID -> URL); the prefab's state manager (Btn_MediaBtn_StateManagers) sets the Plane's Texture to the ID for each
  * ButtonState. Normal, Focus and Disable get `normal`, Press and Select get `pressed`. */
 static int set_images(void *n, const char *normal, const char *pressed) {
-    int (*add_id)(void *, const char *, const char *) = sym("kzuObjectNodeAddResource");
     static const char *const ids[] = { "NormalImage", "FocusImage", "DisableImage", "PressImage", "SelectImage" };
     size_t i; int set = 0;
-    if (!kzu(n) || !add_id || !textures_ready(n)) return 0;
+    if (!kzu(n) || !kz.add_res_id || !textures_ready(n)) return 0;
     for (i = 0; i < sizeof ids / sizeof ids[0]; i++)
-        if (!add_id(kzu(n), ids[i], i < 3 ? normal : pressed)) set++;
+        if (!kz.add_res_id(kzu(n), ids[i], i < 3 ? normal : pressed)) set++;
     if (set < 5) wlog("images: %d of 5 set on %p", set, n);
     return set == 5;
 }
 
 /* A new node from a prefab, or the one made earlier under that name. */
 static void *instance(const char *prefab, const char *parent_path, void *parent, const char *name) {
-    void *(*make)(const char *, const char *) = sym("_ZN15SkObjectNodePtr26InstanceFromPrefabTemplateEPKcS1_");
     char path[96]; void *n;
     snprintf(path, sizeof path, "%s/%s", parent_path, name);
     if ((n = find(root, path))) return n;
     if (!parent) return NULL;
-    if (!make || !(n = make(prefab, name)) || !node_ok(n)) { wlog("cannot make %s from %s", name, prefab); return NULL; }
+    if (!kz.from_prefab || !(n = kz.from_prefab(prefab, name)) || !node_ok(n)) { wlog("cannot make %s from %s", name, prefab); return NULL; }
     ((void (*)(void *, void *))VF(parent, N_ADD_CHILD))(parent, n);
     return n;
 }
 
 static void on_click(void *accepter, void *button, void *param);
-static int kick_pending; /* buttons made disabled, to be enabled on the next UI event */
+static volatile int kick_pending; /* buttons made disabled, to be enabled once frames have been drawn (kick_buttons) */
 static void post_later(unsigned id);
+
+/* ---- Frames drawn ----
+ * The prefab's state manager takes a ButtonState change in Kanzi's update, which runs once a frame. A Disable and the Enable
+ * after it with no frame between are never seen, and a node that has never had a state applied keeps no image: its Plane's
+ * Texture is the prefab's resource ID NormalImage, resolved only when a state is applied, so to nothing before our images
+ * were added (kzuObjectNodeGetResourceIDResourceProperty: NULL). Tiles stayed empty that way (car, December 2026: "images for
+ * certain tiles don't load on the first go"): App-Connect draws no frames at all while another app has the screen, and the
+ * kick 150 ms later enabled the tiles made meanwhile for new phones with none drawn between (emulator, 2026-12-14). Frames are
+ * counted where Kanzi's eglSwapBuffers passes (libUICore-kanzi imports it), and a kick waits for KICK_FRAMES since the last
+ * disable. With none ever counted (not drawn since App-Connect started, or its frames not passing here), the buttons are
+ * enabled after KICK_BLIND_MS, as before, and disabled and enabled again once frames are counted. */
+#define KICK_FRAMES 2
+#define KICK_BLIND_MS 1000
+static volatile unsigned frames, dis_frame, blind_frame;
+static volatile int kick_blind; /* enabled with no frame ever counted: again once there are (blind_frame: the count then) */
+static struct timespec dis_at, retry_at; /* the last disable; the last kick posted again (kick_buttons) */
+unsigned eglSwapBuffers(void *display, void *surface) {
+    static unsigned (*real)(void *, void *);
+    if (!real) real = (unsigned (*)(void *, void *))dlsym(RTLD_NEXT, "eglSwapBuffers");
+    __sync_fetch_and_add(&frames, 1);
+    return real ? real(display, surface) : 0;
+}
+static long ms_since(const struct timespec *t) { /* at most 100000 s, so it fits in a long */
+    struct timespec n; long s;
+    clock_gettime(CLOCK_MONOTONIC, &n);
+    s = (long)(n.tv_sec - t->tv_sec);
+    return s > 100000 ? 100000000L : s * 1000 + (n.tv_nsec - t->tv_nsec) / 1000000;
+}
+/* Every disable of ours goes through here: the kick that enables it waits for frames drawn after the last one. */
+static void disabled_now(void) {
+    dis_frame = frames;
+    clock_gettime(CLOCK_MONOTONIC, &dis_at);
+    kick_pending = 1;
+}
+static void disable_button(void *b) {
+    ((void (*)(void *, int))VF(b, B_SET_ENABLED))(b, 0);
+    disabled_now();
+}
 
 /* The object SkButtonBase::OnClick is called on: the ISkButton's full object (offset-to-top from its vtable). */
 static void *full_object(void *b) { return b ? (char *)b + ((long *)*(void **)b)[-2] : NULL; }
@@ -432,24 +598,21 @@ static void *full_object(void *b) { return b ? (char *)b + ((long *)*(void **)b)
  * added with SkEventHandle::Add, as appconnect does for its own buttons, was never called for buttons made here
  * (dra7-emu, 25 November 2026; the same handler on the stock Info button was not called either). */
 static void *button_for(void *n) {
-    void (*create)(void *, void *) = sym("_ZN11SkButtonPtr28CreateInstanceFromObjectNodeEP13ISkObjectNode");
-    char *vt = sym("_ZTV11SkButtonPtr");
     void *ptr[2], *b;
-    if (!create || !vt || !n) {
-        wlog("button: missing %s%s%s", create ? "" : "create ", vt ? "" : "vtable ", n ? "" : "node");
+    if (!kz.button_create || !kz.button_vt || !n) {
+        wlog("button: missing %s%s%s", kz.button_create ? "" : "create ", kz.button_vt ? "" : "vtable ", n ? "" : "node");
         return NULL;
     }
-    ptr[0] = vt + 8; ptr[1] = NULL;
-    create(ptr, n); /* the reference it holds is kept: the button lives as long as the scene */
+    ptr[0] = kz.button_vt + 8; ptr[1] = NULL;
+    kz.button_create(ptr, n); /* the reference it holds is kept: the button lives as long as the scene */
     if (!(b = ptr[1])) { wlog("button: none made for node %p", n); return NULL; }
     /* As appconnect does with its own SkButtonPtr: the pointer registered a callback to clear itself when the
      * button goes; it lives on this stack, so cancel that. */
     ((void (*)(void *, unsigned long))VF(b, B_CANCEL_DESTROY_CB))(b, (unsigned long)ptr);
     /* The prefab's state manager (Btn_MediaBtn / Btn_Radio-AMFM) sets the icon texture, blend intensity and text
      * visibility only on a ButtonState change, and a new button starts in the state it already has. It goes to
-     * Disable now and back to Normal on a later UI event (kick_buttons), so the Normal state is applied. */
-    ((void (*)(void *, int))VF(b, B_SET_ENABLED))(b, 0);
-    kick_pending = 1;
+     * Disable now and back to Normal once frames have been drawn (kick_buttons), so the Normal state is applied. */
+    disable_button(b);
     return b;
 }
 
@@ -463,24 +626,20 @@ static void *measure_ctrl, *measure_block;
 static void *measurer; /* a label block far wider than any label, off the screen: text there is never wrapped */
 static int phones_sized; /* the Phones label's block made as wide as its text (kick_buttons) */
 static float measure_text(void *block, const char *text) {
-    void (*create)(void *, void *) = sym("_ZN19SkStaticTextCtrlPtr28CreateInstanceFromObjectNodeEP13ISkObjectNode");
-    float (*width)(void *, void *) = sym("_ZNK20SkStaticTextCtrlBase12GetTextWidthESs");
-    void (*str_new)(void *, const char *, const void *) = sym("_ZNSsC1EPKcRKSaIcE");
-    void (*str_del)(void *) = sym("_ZNSsD1Ev");
-    char *vt = sym("_ZTV19SkStaticTextCtrlPtr");
     void *str[1]; char alloc = 0; float w;
-    if (!create || !width || !str_new || !str_del || !vt || !block) return 0;
+    if (!kz_ok || !block) return 0;
     if (measure_block != block) { /* one control per block, made once: it lives as long as the scene */
-        void *ptr[2] = { vt + 8, NULL };
-        create(ptr, block);
+        void *ptr[2];
+        ptr[0] = kz.text_vt + 8; ptr[1] = NULL;
+        kz.text_create(ptr, block);
         if (!(measure_ctrl = ptr[1])) { wlog("measure: no SkStaticTextCtrl"); return 0; }
         ((void (*)(void *, unsigned long))VF(measure_ctrl, B_CANCEL_DESTROY_CB))(measure_ctrl, (unsigned long)ptr);
         measure_block = block;
-        str_new(str, "M", &alloc); width(full_object(measure_ctrl), str); str_del(str); /* the first answer is wrong */
+        kz.str_new(str, "M", &alloc); kz.text_width(full_object(measure_ctrl), str); kz.str_del(str); /* the first answer is wrong */
     }
-    str_new(str, text, &alloc);  /* a std::string by value is passed by reference to a copy (ARM EABI) */
-    w = width(full_object(measure_ctrl), str); /* x MEASURE_K: block units */
-    str_del(str);
+    kz.str_new(str, text, &alloc);  /* a std::string by value is passed by reference to a copy (ARM EABI) */
+    w = kz.text_width(full_object(measure_ctrl), str); /* x MEASURE_K: block units */
+    kz.str_del(str);
     return w;
 }
 
@@ -534,9 +693,8 @@ static void close_popup(void) {
 
 /* A text block w units wide (the prefab's is 2.8: a phone's name would end in "..."). */
 static void text_width(void *n, float w) {
-    int (*set_float)(void *, void *, float) = sym("kzuObjectNodeSetFloatProperty");
-    void *lw = ptype_global("KZU_PROPERTY_TYPE_LAYOUT_WIDTH");
-    if (kzu(n) && set_float && lw) set_float(kzu(n), lw, w);
+    void *lw = ptype(kz.pt_width);
+    if (kzu(n) && kz.set_float && lw) kz.set_float(kzu(n), lw, w);
 }
 
 static void scale_translate(float m[16], float sx, float sy, float x, float y) {
@@ -592,10 +750,7 @@ static void open_popup(void) {
         snprintf(normal, sizeof normal, URL("WCP_Pop_%s-N"), part);
         snprintf(pressed, sizeof pressed, URL("WCP_Pop_%s-P"), part);
         set_images(rows[i], normal, pressed);
-        if (row_btn[i]) { /* applied on the next ButtonState change (button_for, kick_buttons) */
-            ((void (*)(void *, int))VF(row_btn[i], B_SET_ENABLED))(row_btn[i], 0);
-            kick_pending = 1;
-        }
+        if (row_btn[i]) disable_button(row_btn[i]); /* applied on the next ButtonState change (button_for, kick_buttons) */
         if (i < u.n && confirm_addr[0] && !strcmp(u.p[i].addr, confirm_addr)) {
             snprintf(text, sizeof text, "%s", label_forget); /* "Forget <name>?" did not fit beside the cross */
             snprintf(row_cmd[i], sizeof row_cmd[i], "select %s", u.p[i].addr);
@@ -635,7 +790,7 @@ static void open_popup(void) {
                 }
             }
             if (del[i]) {
-                if (del_btn[i]) { ((void (*)(void *, int))VF(del_btn[i], B_SET_ENABLED))(del_btn[i], 0); kick_pending = 1; }
+                if (del_btn[i]) disable_button(del_btn[i]);
                 place(del[i], base, POP_W - POP_ARROW_X - DEL_INSET - DEL_W / 2 + GRID_X, top_y - 1 - (POP_PITCH - 1) / 2 + GRID_Y,
                       2 * POP_DZ + i * ROW_DZ + TEXT_DZ, DEL_W, DEL_W);
                 snprintf(del_cmd[i], sizeof del_cmd[i], "forget %s", u.p[i].addr);
@@ -682,14 +837,44 @@ static void *send_cmd(void *arg) {
     return NULL;
 }
 
-static void post(unsigned id);
+static int post(unsigned id);
 static void *disarm_thread(void *arg) { (void)arg; sleep(DEL_ARM_SECS); post(WCP_DISARM); return NULL; }
+
+/* The radio's accent colour, 0xRRGGBB (-1 not known yet): the colour its whole UI is tinted with (the coding's
+ * amber, red or blue, or the one 330 Air's theme or desay-aa's Appearance chose). The app framework hands it to the
+ * view at activation and on every change; App-Connect's own SVPAppconnectView::OnUpdateAmbientColour calls the
+ * framework's first, through the PLT, so it passes here, then tints its UI with it (FillColor on ROOT). */
+static volatile long accent = -1;
+int _ZN17SVPAppFw_GUI_View21OnUpdateAmbientColourEj(void *self, unsigned colour) {
+    static int (*real)(void *, unsigned);
+    long c = colour & 0xffffff;
+    if (!real) real = (int (*)(void *, unsigned))dlsym(RTLD_NEXT, "_ZN17SVPAppFw_GUI_View21OnUpdateAmbientColourEj");
+    if (c != accent) {
+        accent = c;
+        wlog("accent colour #%06lx", c);
+        if (addresses_ok) post(WCP_EVT); /* on the UI thread already; the spinner follows at the next redraw */
+    }
+    return real ? real(self, colour) : 0;
+}
+/* Before the first OnUpdateAmbientColour (our library loaded after the view's activation): asked directly, from the
+ * watcher thread (the call may wait on the settings service). Kept only while the accent is still unknown: the
+ * framework's own call may have come on the UI thread while this one waited, and its colour is the newer. */
+static void ask_accent(void) {
+    unsigned c = 0;
+    if (accent >= 0 || !kz.get_accent || !kz.get_accent(&c)) return;
+    if (!__sync_bool_compare_and_swap(&accent, -1L, (long)(c & 0xffffff))) return;
+    wlog("accent colour #%06lx (asked)", (long)(c & 0xffffff));
+    if (addresses_ok) post(WCP_EVT);
+}
+
+#include "phones_screen.c"
 
 static void on_click(void *accepter, void *button, void *param) {
     int i; pthread_t t;
     (void)param;
     wlog("click: button %p (Phones %p, accepter %p, pop-up %s)", button, phones_btn, accepter, popup_open ? "open" : "closed");
     if (!button) return;
+    if (ps_click(button)) return;
     if (button == phones_btn) { if (popup_open) close_popup(); else open_popup(); return; }
     if (button == dim_btn) { close_popup(); return; }
     for (i = 0; i < row_count && i < MAX_PHONES; i++) {
@@ -726,7 +911,8 @@ void _ZN12SkButtonBase7OnClickERb(void *self, char *handled) {
     static void (*real)(void *, char *);
     void *mine = NULL; int i;
     if (!real) real = (void (*)(void *, char *))dlsym(RTLD_NEXT, "_ZN12SkButtonBase7OnClickERb");
-    if (self && phones_btn && self == full_object(phones_btn)) mine = phones_btn;
+    mine = ps_owner(self);
+    if (!mine && self && phones_btn && self == full_object(phones_btn)) mine = phones_btn;
     if (!mine && self && dim_btn && popup_open && self == full_object(dim_btn)) mine = dim_btn;
     for (i = 0; !mine && self && i < row_count; i++)
         if (row_btn[i] && self == full_object(row_btn[i])) mine = row_btn[i];
@@ -735,6 +921,28 @@ void _ZN12SkButtonBase7OnClickERb(void *self, char *handled) {
     if (!mine) { if (real) real(self, handled); return; }
     if (handled) *handled = 1;
     on_click(dlg, mine, NULL);
+}
+
+/* void SVPTipClient::OnTipDlgEvent(int, SVPTIP::EVENT_TYPE, int) (libtip.so; SVPTipClient's vtable slot 8, filled by
+ * symbol, which RCF's callback from the toptip app calls): every tip event for this process, on an RCF thread. The
+ * stock one hands it to every listener (App-Connect's pop-up managers, which compare the handle with theirs). Events
+ * for the Phones screen's own tips go to phones_screen.c (ps_tip_event) and no further; the rest as stock. */
+void _ZN12SVPTipClient13OnTipDlgEventEiN6SVPTIP10EVENT_TYPEEi(void *self, int tip, int type, int param) {
+    static void (*real)(void *, int, int, int);
+    if (!real) real = (void (*)(void *, int, int, int))dlsym(RTLD_NEXT, "_ZN12SVPTipClient13OnTipDlgEventEiN6SVPTIP10EVENT_TYPEEi");
+    if (ps_tip_event(self, tip, type, param)) return;
+    if (real) real(self, tip, type, param);
+}
+
+/* void SVPTipClient::OnHKEvent(unsigned int, long) (libtip.so; SVPTipClient's vtable slot 10, filled by symbol, next to
+ * OnTipDlgEvent): a hard key, which toptip's process hands its tip service (TopTipProcess::OnHKEvent) and the service
+ * reports to every tip client, on an RCF thread. One that closes tips hides the Phones screen's own as Cancel
+ * (phones_screen.c ps_tip_hk); every key goes on to App-Connect's listeners as stock. */
+void _ZN12SVPTipClient9OnHKEventEjl(void *self, unsigned key, long state) {
+    static void (*real)(void *, unsigned, long);
+    if (!real) real = (void (*)(void *, unsigned, long))dlsym(RTLD_NEXT, "_ZN12SVPTipClient9OnHKEventEjl");
+    ps_tip_hk(key, state);
+    if (real) real(self, key, state);
 }
 
 /* Whether the button belongs on the bar. The device type is asked again only when `recheck` is set (events that
@@ -754,6 +962,7 @@ static int want_button(int recheck) {
 static void sync_bar(int recheck) {
     int want;
     if (!dlg || !phones_node) return;
+    if (ps_wanted()) return; /* the Phones screen has the bar (phones_screen.c ps_sync) */
     want = want_button(recheck);
     if (want) {
         if (shown(closebtn)) show(closebtn, 0);
@@ -775,6 +984,7 @@ static void sync_bar(int recheck) {
  * sizes belong to the process, not a dialog, and stay. */
 static void forget_dialog(void) {
     dlg = root = top = bar = info = closebtn = plane = NULL;
+    ps_forget();
     phones_node = phones_btn = dim = dim_btn = NULL;
     measure_ctrl = measure_block = measurer = NULL;
     memset(rows, 0, sizeof rows); memset(row_btn, 0, sizeof row_btn); memset(row_cmd, 0, sizeof row_cmd);
@@ -787,7 +997,14 @@ static void setup_bar(void *d) {
     float m[16];
     void *(*rootf)(void *);
     void *holder = *(void **)((char *)d + 0x20); /* SVPBaseDlg's layer; slot 0x10 gives its root node */
+    static int kz_logged;
     forget_dialog();
+    /* Looked up at the start; anything missing then is looked for again here, once Kanzi is surely loaded. */
+    if (!kz_ok && !kz_resolve(!kz_logged)) {
+        if (!kz_logged) wlog("Kanzi or app framework functions missing; no Phones button or screen");
+        kz_logged = 1;
+        return;
+    }
     dlg = d;
     if (!holder) return;
     rootf = (void *(*)(void *))VF(holder, 0x10);
@@ -819,6 +1036,7 @@ static void setup_bar(void *d) {
     show(phones_node, 0);
     { float w = 0; bar_slot_width(&w); wlog("Phones button made (slot width %.1f, at x %.1f y %.1f)", w, m[12], m[13]); }
     sync_bar(1);
+    ps_sync();
     if (kick_pending) post_later(WCP_KICK);
 }
 
@@ -829,7 +1047,7 @@ void *_ZN10SVPBaseDlg16LoadRelativeNodeEPKc(void *self, const char *path) {
     size_t n = path ? strlen(path) : 0;
     static const char tail[] = "Btn_AppConnect_Close_Connection_Prefab";
     if (!real) real = (void *(*)(void *, const char *))dlsym(RTLD_NEXT, "_ZN10SVPBaseDlg16LoadRelativeNodeEPKc");
-    r = real(self, path);
+    r = real ? real(self, path) : NULL;
     if (addresses_ok && self && *(void **)self == (void *)A_MAINDLG_VTABLE &&
         n >= sizeof tail - 1 && !strcmp(path + n - (sizeof tail - 1), tail)) setup_bar(self);
     return r;
@@ -843,7 +1061,7 @@ void _ZN10SVPBaseDlgD2Ev(void *self) {
         forget_dialog();
         wlog("main dialog closed");
     }
-    real(self);
+    if (real) real(self);
 }
 
 static void clear_kept_name(void) {
@@ -866,12 +1084,11 @@ static void ui_running(void) {
  * Each is narrowed; FlowLayout_Cell, a stack layout, places it by its scaled width, so it still meets the middle. */
 static float glow_m0[2], glow_x0[2];
 static void narrow_glow_ends(void *row) {
-    int (*size)(void *, float *) = sym("kzuObjectNodeGetActualSize");
     static const char *const ends[] = { "CellX3Text_Node/FlowLayout_Cell/Mat_Left", "CellX3Text_Node/FlowLayout_Cell/Mat_Right" };
     float m[16], a[3], s = 1 / TEXT_SCALE; int k;
-    for (k = 0; k < 2 && size; k++) {
+    for (k = 0; k < 2 && kz.actual_size; k++) {
         void *e = find(row, ends[k]);
-        if (!kzu(e) || size(kzu(e), a) || !(a[0] > 0) || get_matrix(e, m)) continue;
+        if (!kzu(e) || kz.actual_size(kzu(e), a) || !(a[0] > 0) || get_matrix(e, m)) continue;
         if (glow_m0[k] == 0) glow_m0[k] = m[0], glow_x0[k] = m[12]; /* the prefab's own (rows are reused) */
         m[0] = glow_m0[k] * s;
         m[12] = glow_x0[k]; /* the stack layout places it by its scaled width: it meets the middle again */
@@ -879,9 +1096,45 @@ static void narrow_glow_ends(void *row) {
     }
 }
 
-/* Enable the buttons button_for left disabled (on the UI thread, after the event that made them). */
+/* Every button of ours enabled (on) or disabled: the Phones button and its pop-up's, and the Phones screen's (ps_buttons). */
+static void all_buttons(int on) {
+    int i;
+    ps_buttons(on);
+    if (phones_btn) ((void (*)(void *, int))VF(phones_btn, B_SET_ENABLED))(phones_btn, on);
+    if (dim_btn) ((void (*)(void *, int))VF(dim_btn, B_SET_ENABLED))(dim_btn, on);
+    for (i = 0; i < MAX_ROWS; i++)
+        if (row_btn[i]) ((void (*)(void *, int))VF(row_btn[i], B_SET_ENABLED))(row_btn[i], on);
+    for (i = 0; i < MAX_PHONES; i++)
+        if (del_btn[i]) ((void (*)(void *, int))VF(del_btn[i], B_SET_ENABLED))(del_btn[i], on);
+}
+
+/* Enable the buttons button_for left disabled (on the UI thread, WCP_KICK), once KICK_FRAMES have been drawn since the last
+ * disable (Frames drawn, above). Before that it is posted again: in 150 ms while frames are being drawn, or while none has
+ * ever been counted, for KICK_BLIND_MS; while App-Connect has drawn before but draws nothing now (another app has the
+ * screen), watch() posts it once frames come. Meanwhile the first update gives the Disable state its DisableImage, which is
+ * the same image (set_images). */
 static void kick_buttons(void) {
     int i;
+    unsigned seen = frames - dis_frame;
+    if (kick_blind && frames != blind_frame) { /* enabled with no frame ever counted; frames now: once more */
+        kick_blind = 0;
+        all_buttons(0);
+        disabled_now();
+        wlog("frames drawn now: buttons disabled and enabled again");
+        post_later(WCP_KICK);
+        return;
+    }
+    if (kick_pending && seen < KICK_FRAMES) {
+        if (seen || (!frames && ms_since(&dis_at) < KICK_BLIND_MS)) {
+            /* one kick posted again at a time: several are often under way (each event that draws posts one) */
+            if (ms_since(&retry_at) >= 100) { clock_gettime(CLOCK_MONOTONIC, &retry_at); post_later(WCP_KICK); }
+            return;
+        }
+        if (frames) return; /* drawn before, not now: watch() posts the kick once frames are drawn again */
+        kick_blind = 1;
+        blind_frame = frames;
+        wlog("no frame drawn %d ms after a disable: buttons enabled with none seen, and again once frames are", KICK_BLIND_MS);
+    }
     kick_pending = 0;
     for (i = 0; popup_open && i < row_count; i++) narrow_glow_ends(rows[i]);
     /* The Phones label keeps the Close-Connection prefab's block (2.8 units, for its longer text), and the press
@@ -895,12 +1148,7 @@ static void kick_buttons(void) {
             wlog("Phones label %.2f units wide", w);
         }
     }
-    if (phones_btn) ((void (*)(void *, int))VF(phones_btn, B_SET_ENABLED))(phones_btn, 1);
-    if (dim_btn) ((void (*)(void *, int))VF(dim_btn, B_SET_ENABLED))(dim_btn, 1);
-    for (i = 0; i < MAX_ROWS; i++)
-        if (row_btn[i]) ((void (*)(void *, int))VF(row_btn[i], B_SET_ENABLED))(row_btn[i], 1);
-    for (i = 0; i < MAX_PHONES; i++)
-        if (del_btn[i]) ((void (*)(void *, int))VF(del_btn[i], B_SET_ENABLED))(del_btn[i], 1);
+    all_buttons(1);
 }
 
 /* Events reach the app's views here, on its UI thread. */
@@ -909,8 +1157,10 @@ long _ZN15SVPAppFw_GUI_UI11OnProcEventEiPPv(void *self, int id, void **args) {
     static int first = 1;
     long r;
     if (!real) real = (long (*)(void *, int, void **))dlsym(RTLD_NEXT, "_ZN15SVPAppFw_GUI_UI11OnProcEventEiPPv");
-    if (first) { first = 0; ui_running(); wlog("UI events seen"); }
+    if (first) { first = 0; ui_running(); wlog("UI events seen"); ps_tip_start(); }
     if (id == WCP_KICK) { kick_buttons(); return 0; }
+    if (id == WCP_TICK) { ps_tick(); return 0; }
+    if (id == WCP_TIP) { ps_tip_poll(); return 0; }
     if (id == WCP_DISARM) {
         struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
         if (confirm_addr[0] && now.tv_sec - confirm_at.tv_sec >= DEL_ARM_SECS) {
@@ -923,41 +1173,76 @@ long _ZN15SVPAppFw_GUI_UI11OnProcEventEiPPv(void *self, int id, void **args) {
         if (addresses_ok && dongle_current) clear_kept_name();
         if (popup_open) open_popup();
         sync_bar(1);
+        ps_sync();
         return 0;
     }
-    r = real(self, id, args);
+    r = real ? real(self, id, args) : 0;
     /* 1, 2, 0x14-0x17: device and connection changes in CAppconnectMainDlg::OnEvent */
-    if (addresses_ok) sync_bar(id == 1 || id == 2 || (id >= 0x14 && id <= 0x17));
+    if (addresses_ok) { sync_bar(id == 1 || id == 2 || (id >= 0x14 && id <= 0x17)); ps_sync(); }
     return r;
 }
 
-static void post(unsigned id) {
-    void *(*get_ws)(void) = sym("_ZN9ISVPAppFw5GetWSEv");
-    void *ws = get_ws ? get_ws() : NULL;
-    if (ws) ((void (*)(void *, unsigned, int, void **, int *, unsigned))VF(ws, 0x10))(ws, id, 0, NULL, NULL, 0);
+/* An event onto the app's own queue, for the UI thread; 1 when it went. */
+static int post(unsigned id) {
+    void *ws = kz.get_ws ? kz.get_ws() : NULL;
+    if (!ws) return 0;
+    ((void (*)(void *, unsigned, int, void **, int *, unsigned))VF(ws, 0x10))(ws, id, 0, NULL, NULL, 0);
+    return 1;
 }
 
-/* Post an event to the UI thread after a frame or two have been drawn (kick_buttons needs the change seen). */
+/* Post an event to the UI thread 150 ms from now: usually several frames later (kick_buttons counts them, and waits on). */
 static void *post_thread(void *arg) { usleep(150000); post((unsigned)(uintptr_t)arg); return NULL; }
 static void post_later(unsigned id) {
     pthread_t t;
     if (pthread_create(&t, NULL, post_thread, (void *)(uintptr_t)id) == 0) pthread_detach(t);
 }
 
-/* Follow wcpd's ui-state and ask the UI thread to redraw when the name or the list changes. */
+/* Follow wcpd's ui-state and ask the UI thread to redraw when the name or the list changes. The file is read whole:
+ * with 2 KB, eight long names pushed the screen's lines (then written last) out of the buffer (review A11). Its two
+ * copies are this thread's own, not on its stack. */
 static void *watch(void *arg) {
-    char buf[2048], seen[2048] = "", shown_before[72] = ""; unsigned idle_ticks = 0;
+    static char buf[UI_MAX], seen[UI_MAX];
+    char shown_before[72] = "", said[160] = ""; unsigned idle_ticks = 0, accent_ticks = 0; int more, big_logged = 0, version_logged = 0;
     (void)arg;
     for (;;) {
-        FILE *f = fopen(UI_STATE, "r");
-        size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
-        if (f) fclose(f);
-        buf[n] = 0;
+        long got = read_text(UI_STATE, buf, sizeof buf, &more);
+        size_t n = got > 0 ? (size_t)got : 0;
+        if (more && !big_logged) { big_logged = 1; wlog("ui-state is over %d bytes; only that much is read", UI_MAX - 1); }
+        /* buttons waiting for frames since their disable (drawn now, or none ever counted and KICK_BLIND_MS over), or enabled
+         * with none ever counted (drawn now): kick_buttons */
+        if (addresses_ok && ((kick_pending && (frames != dis_frame || (!frames && ms_since(&dis_at) >= KICK_BLIND_MS))) ||
+                             (kick_blind && frames != blind_frame))) post(WCP_KICK);
         if (!n && ++idle_ticks % 20 == 0) read_registry(); /* wcpd not running: a phone paired since? */
+        if (accent < 0 && ++accent_ticks % 10 == 1) ask_accent(); /* every 5 s until known */
+        if (!n && wcp_starting()) {                        /* the dongle coming up: the stored list, as "starting" */
+            char st[16] = ""; FILE *r = fopen(STAGE, "r"); long more_n;
+            if (r) { if (!fgets(st, sizeof st, r)) st[0] = 0; fclose(r); st[strcspn(st, "\r\n")] = 0; }
+            if ((r = fopen(POWER, "r"))) { /* the radio in standby: nothing is starting, and nothing is late */
+                char pw[8] = "";
+                if (fgets(pw, sizeof pw, r) && !strncmp(pw, "off", 3)) snprintf(st, sizeof st, "standby");
+                fclose(r);
+            }
+            n = (size_t)snprintf(buf, sizeof buf, "#starting\nstage=%s\n", st);
+            if ((more_n = read_text(PHONES_PATH, buf + n, sizeof buf - n, NULL)) > 0) n += (size_t)more_n;
+        }
+        {   /* the dongle on the radio's USB port, as soon as it shows (its virtual CD first): the Phones screen
+             * takes over then, not once App-Connect has made it its device (car, 2026-12-12) */
+            int on = dongle_plugged();
+            if (on != dongle_usb) {
+                dongle_usb = on;
+                wlog("dongle %s the USB port", on ? "on" : "off");
+                if (addresses_ok) post(WCP_EVT);
+            }
+        }
         if (strcmp(buf, seen)) {
-            struct ui u; const char *name; char now[72];
+            struct ui u; const char *name; char now[72], line[160];
             memcpy(seen, buf, n + 1);
-            if (n) parse_ui(buf, &u); else memset(&u, 0, sizeof u);
+            if (!strncmp(buf, "#starting\n", 10)) parse_registry(buf + 10, &u);
+            else if (n) parse_ui(buf, &u); else memset(&u, 0, sizeof u);
+            if (u.version > 1 && !version_logged) { /* a change a reader must know of: read as far as it goes */
+                version_logged = 1;
+                wlog("ui-state version %d is newer than this library's (1)", u.version);
+            }
             pthread_mutex_lock(&lock);
             ui = u;
             name = shown_name();
@@ -967,7 +1252,12 @@ static void *watch(void *arg) {
                 post(WCP_EVT);
                 if (dongle_current && strcmp(now, shown_before)) post(EVT_ANDROID_CONNECTED);
             }
-            if (strcmp(now, shown_before)) wlog("wcpd: %s, showing \"%s\"", u.valid ? u.state : "not running", now);
+            /* Once per change of wcpd's state, the start-up's step or the name: ui-state changes for much else (the
+             * pairing window's clock, a phone's line), and each change while starting or idle logged the same line again
+             * (car, 2026-12-16). */
+            snprintf(line, sizeof line, "wcpd: %s%s%s, showing \"%s\"", u.valid ? u.state : u.starting ? "starting" : "not running",
+                     !u.valid && u.starting && u.stage[0] ? " " : "", !u.valid && u.starting ? u.stage : "", now);
+            if (strcmp(line, said)) { wlog("%s", line); copy_field(said, sizeof said, line); }
             copy_field(shown_before, sizeof shown_before, now);
         }
         usleep(500000);
@@ -1003,10 +1293,15 @@ __attribute__((constructor)) static void init(void) {
     if ((e = getenv("WCP_UI_FORGET")) && *e) label_forget = e;
     if ((e = getenv("WCP_UI_IDLE")) && *e) label_idle = e;
     if ((e = getenv("WCP_USB_IDS")) && *e) copy_field(usb_ids, sizeof usb_ids, e);
+    if ((e = getenv("WCP_USB_CDROM_IDS"))) copy_field(cd_ids, sizeof cd_ids, e);
+    if ((e = getenv("WCP_UI_SCREEN")) && !strcmp(e, "0")) ps_enabled = 0;
+    if ((e = getenv("WCP_UI_TIPS")) && !strcmp(e, "0")) ps_tips_enabled = 0;
     fake = access(FAKE_PATH, F_OK) == 0;
     read_registry();
     addresses_ok = check_addresses();
+    kz_resolve(0); /* the libraries appconnect links are loaded by now; anything still missing is looked for again */
     wlog("loaded in %s; dongle names %s; %s; last phone \"%s\"%s", exe, dongle_names,
          addresses_ok ? "SW0317 build" : "name only", reg_last, fake ? "; FAKE device (appconnect-fake)" : "");
     if (pthread_create(&t, NULL, watch, NULL) == 0) pthread_detach(t);
+    if (ps_enabled && pthread_create(&t, NULL, ps_tick_thread, NULL) == 0) pthread_detach(t);
 }

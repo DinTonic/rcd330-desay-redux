@@ -1,0 +1,4 @@
+v=1
+btname=RCD330 AIR
+visible=12345
+state=idle

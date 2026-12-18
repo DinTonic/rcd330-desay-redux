@@ -11,6 +11,7 @@ W=/svp/wcp
 D=/storage/data/wcp
 R=/tmp/run/wcp
 . "$W/wcp.conf"
+for f in "$W"/wcp.d/*.conf; do [ -f "$f" ] && . "$f"; done  # in wcp-init's order
 [ -f "$D/wcp.conf" ] && . "$D/wcp.conf"
 mkdir -p "$R" 2>/dev/null
 log() { read -r up _ < /proc/uptime; echo "[$up] [wcp-hotplug] $*" >> "$D/wcp.log"; }

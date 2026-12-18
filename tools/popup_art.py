@@ -7,8 +7,10 @@ open arrow under the bottom edge, 11 px deep, pointing at the button. Plain shap
     popup_art.py <out dir>
 
 Writes wcp-pop-<part>-<N|P>.png (part = top, mid, bot, one; P is the pressed row), wcp-pop-dim.png, the
-shade the radio lays over the screen behind its pop-up, and wcp-del-<N|P>.png, the cross at the end of a phone's
-row that forgets the phone. One texture pixel is one screen pixel.
+shade the radio lays over the screen behind its pop-up, wcp-del-<N|P>.png, the cross at the end of a phone's
+row that forgets the phone, and wcp-kind-<cp|aa>.png, the mark at the start of a phone's row for what it was last
+used for: wireless CarPlay (a rounded square with a play triangle) or wireless Android Auto (a navigation arrow in a
+circle). Plain marks, not the brands' logos. One texture pixel is one screen pixel.
 
 A row piece is line 0 (the frame's top edge, or the line between rows) then 60 px of row. bot and one, the
 last row, add the frame's bottom edge (line 61, over the red line) and the arrow below it (lines 62-72).
@@ -36,6 +38,8 @@ DEL = 60                         # the cross's square: one row tall
 DEL_ARM, DEL_STROKE = 9, 1.4     # half the cross's span, half its stroke width (px)
 DEL_COLOUR = {"N": 176, "P": 255}  # grey as the arrow's sides; white while pressed (the glow is the state manager's)
 DIM = (0, 0, 0, 184)             # the radio's shade: 255 -> 71 behind the pop-up (28 %)
+KIND = 44                        # a phone's mark: a square at the row's start, its glyph about 26 px
+KIND_GREY = 200                  # a little brighter than the cross: it is read, not pressed
 
 
 def png(w, h, px):
@@ -92,6 +96,39 @@ def cross(state):
     return png(DEL, DEL, px)
 
 
+def kind(which):
+    """A mark drawn from signed distances (negative inside), antialiased by coverage, premultiplied, on a clear square."""
+    c = (KIND - 1) / 2
+    def rounded_box(x, y, half, r):  # distance to a rounded square centred on c
+        qx, qy = abs(x - c) - half + r, abs(y - c) - half + r
+        return (max(qx, 0) ** 2 + max(qy, 0) ** 2) ** 0.5 + min(max(qx, qy), 0) - r
+    def polygon(x, y, pts):  # distance to a closed polygon, negative inside (even-odd)
+        d, inside = 1e9, False
+        for i in range(len(pts)):
+            (ax, ay), (bx, by) = pts[i], pts[i - 1]
+            ex, ey, wx, wy = bx - ax, by - ay, x - ax, y - ay
+            t = max(0.0, min(1.0, (wx * ex + wy * ey) / (ex * ex + ey * ey)))
+            d = min(d, ((wx - t * ex) ** 2 + (wy - t * ey) ** 2) ** 0.5)
+            if (ay > y) != (by > y) and x < ax + (y - ay) * ex / ey:
+                inside = not inside
+        return -d if inside else d
+    px = []
+    for y in range(KIND):
+        for x in range(KIND):
+            if which == "cp":  # an outlined rounded square, a play triangle inside
+                ring = abs(rounded_box(x, y, 13, 5)) - 1.1
+                tri = polygon(x, y, [(c - 4, c - 6.5), (c - 4, c + 6.5), (c + 7, c)])
+                d = min(ring, tri)
+            else:  # an outlined circle, a navigation arrow inside, pointing up
+                ring = abs(((x - c) ** 2 + (y - c) ** 2) ** 0.5 - 13) - 1.1
+                arrow = polygon(x, y, [(c, c - 8), (c + 6.5, c + 7), (c, c + 3.5), (c - 6.5, c + 7)])
+                d = min(ring, arrow)
+            a = max(0.0, min(1.0, 0.5 - d))
+            v = round(KIND_GREY * a)
+            px.append((v, v, v, round(255 * a)))
+    return png(KIND, KIND, px)
+
+
 def main(out):
     for part in ("top", "mid", "bot", "one"):
         for state in ("N", "P"):
@@ -102,6 +139,9 @@ def main(out):
             f.write(cross(state))
     with open(out + "/wcp-pop-dim.png", "wb") as f:
         f.write(png(1, 1, [DIM]))
+    for which in ("cp", "aa"):
+        with open("%s/wcp-kind-%s.png" % (out, which), "wb") as f:
+            f.write(kind(which))
 
 
 if __name__ == "__main__":

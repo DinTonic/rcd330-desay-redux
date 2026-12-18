@@ -19,5 +19,6 @@ docker run --rm --platform linux/amd64 -v "$ROOT":/p:ro -v "$ROOT/out/payload/wc
         ${T}gcc $F -o /o/libwcp-$L.so /p/src/libwcp-$L/wcp_$L.c -L$S -Wl,--no-as-needed -l:libGeneralCtrls-kanzi.so -Wl,--as-needed $X ;;
     esac
     ${T}strip --strip-unneeded /o/libwcp-$L.so'
-[ "${2:-}" = res ] && python3 -I "$ROOT/tools/popup_art.py" "$ROOT/out/payload/wcp/res"
+[ "${2:-}" = res ] && python3 -I "$ROOT/tools/popup_art.py" "$ROOT/out/payload/wcp/res" &&
+    python3 -I "$ROOT/tools/phones_art.py" "$ROOT/out/payload/wcp/res"
 echo "out/payload/wcp/libwcp-$L.so"

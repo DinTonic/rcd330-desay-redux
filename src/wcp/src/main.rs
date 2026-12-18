@@ -14,10 +14,14 @@ pub(crate) fn stamped(line: String) {
     let _ = writeln!(std::io::stdout().lock(), "[{up}] {line}");
 }
 
+mod android;
+mod broker;
 mod bt;
+mod cluster;
 mod control;
 mod phones;
 mod proto;
+mod sdp;
 mod session;
 mod ui;
 
@@ -26,38 +30,32 @@ mod ui;
 #[path = "../../carplayd/rust/carplayd/crates/wireless/src/bt_bringup.rs"]
 mod bt_bringup;
 #[allow(dead_code)]
-#[path = "../../carplayd/rust/carplayd/crates/wireless/src/rfcomm.rs"]
-mod rfcomm;
-#[allow(dead_code)]
-#[path = "../../carplayd/rust/carplayd/crates/wireless/src/sdp_server.rs"]
-mod sdp_server;
-#[allow(dead_code)]
-mod ssp_agent; // our copy (src/wcp/src/ssp_agent.rs): numeric comparison and registered UUIDs
+mod ssp_agent; // our copy (src/wcp/src/ssp_agent.rs): numeric comparison only, in the pairing window
 
-use control::Control;
+use broker::{Action, Link, Paged};
+use control::{Control, Event};
 use proto::Ap;
-use session::{Config, FdTransport, Session};
+use proto::AirPlayInfo;
+use session::{Config, FdTransport, Platform, Session};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixListener;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use ui::Hub;
 
 const CONTROL_SOCK: &str = "/tmp/run/wcp/carplay.sock";
 const TO_IAP: &str = "/storage/data/pipe_wifiToiap";
 const FROM_IAP: &str = "/storage/data/pipe_iapTowifi";
 const RFCOMM_CHANNEL: u8 = 1;
-const BT_RELEASE_AFTER: Duration = Duration::from_secs(8);
-
-/// Wait before the next try to open iAP2 to the known phone: short while it may just be waking up, then
-/// the old 15 s so a phone that is away is not paged constantly.
-fn reconnect_delay(failures: usize) -> Duration {
-    Duration::from_secs(match failures { 0 => 15, 1 => 2, 2 => 4, 3 => 8, _ => 15 })
-}
+/// Emulator test mode: the phones on the test sockets, as kernel-order addresses (0C:DB:EA:F0:BE:C3, the emulator
+/// test's "Test iPhone 15", and 02:00:00:00:AA:01).
+const TEST_IPHONE: [u8; 6] = [0xc3, 0xbe, 0xf0, 0xea, 0xdb, 0x0c];
+const TEST_ANDROID: [u8; 6] = [0x01, 0xaa, 0x00, 0x00, 0x00, 0x02];
 
 fn log(m: &str) {
     println!("[wcpd] {m}");
@@ -100,13 +98,35 @@ fn open_fifo(path: &str) -> std::io::Result<File> {
     OpenOptions::new().read(true).write(true).open(path)
 }
 
-fn tunnel(ctl: Control, cfg: Arc<Config>, stop: Arc<AtomicBool>) {
+/// Whatever the last session left in the FIFO from the AirPlay bridge: read and dropped, so the new tunnel starts clean.
+fn drain(f: &File) -> usize {
+    let fd = f.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    let (mut b, mut n) = ([0u8; 4096], 0);
+    loop {
+        let r = unsafe { libc::read(fd, b.as_mut_ptr() as *mut libc::c_void, b.len()) };
+        if r <= 0 {
+            break;
+        }
+        n += r as usize;
+    }
+    unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+    n
+}
+
+/// The iAP2 session inside AirPlay (cluster.rs), until `stop`.
+fn tunnel(ctl: Control, cfg: Arc<Config>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let r = open_fifo(TO_IAP).and_then(|r| Ok((r, open_fifo(FROM_IAP)?)));
         let (r, w) = match r {
             Ok(x) => x,
             Err(e) => return log(&format!("iAP FIFO open failed: {e}")),
         };
+        let stale = drain(&r) + drain(&w);
+        if stale > 0 {
+            log(&format!("{stale} bytes left from the last session dropped"));
+        }
         log("Wi-Fi iAP tunnel started");
         let mut t = FdTransport { r, w };
         let mut p = ctl;
@@ -114,150 +134,289 @@ fn tunnel(ctl: Control, cfg: Arc<Config>, stop: Arc<AtomicBool>) {
             log(&format!("Wi-Fi iAP tunnel error: {e}"));
         }
         log("Wi-Fi iAP tunnel ended");
-    });
+    })
 }
 
-struct Shared {
-    ctl: Control,
-    cfg: Arc<Config>,
-    airplay: Arc<AtomicBool>,
-    bt_stop: Arc<AtomicBool>,
-    bt_busy: Arc<AtomicBool>,
-    hub: Arc<ui::Hub>,
-}
-
-fn serve(mut t: FdTransport, s: &Shared) {
-    s.bt_stop.store(false, Ordering::Relaxed);
-    let mut p = s.ctl.clone();
-    let mut session = Session::new(&mut t, &mut p, &s.cfg);
-    if let Err(e) = session.run(&s.bt_stop) {
-        log(&format!("session error: {e}"));
-    }
-    let started = session.carplay_started;
-    drop(session);
-    // After 0x4301 the phone may leave Bluetooth before it has joined the access point.
-    if started {
-        for _ in 0..60 {
-            if s.airplay.load(Ordering::Relaxed) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
-    }
-    if !s.airplay.load(Ordering::Relaxed) {
-        let _ = s.ctl.request("stop");
-    }
-}
-
-/// Follow the AirPlay session: run iAP2 inside it, then release the Bluetooth iAP2 link.
-fn follow_airplay(events: std::sync::mpsc::Receiver<bool>, s: Arc<Shared>) {
+/// Follow the CarPlay hook's events: the radio's power, and the AirPlay session (tell the broker, and run iAP2 inside
+/// it). The old tunnel is given 2 s to end before a new one reads the same FIFOs; a tunnel stuck in a write is left
+/// behind rather than holding up every later event.
+fn follow_airplay(events: std::sync::mpsc::Receiver<Event>, hub: Arc<Hub>, ctl: Control, cfg: Arc<Config>) {
     let mut stop = Arc::new(AtomicBool::new(true));
-    for on in events {
+    let mut running: Option<std::sync::mpsc::Receiver<()>> = None;
+    for e in events {
+        let (on, token) = match e {
+            Event::Power(on) => {
+                hub.power(on);
+                continue;
+            }
+            Event::Iap(on, token) => (on, token),
+        };
         stop.store(true, Ordering::Relaxed);
-        s.airplay.store(on, Ordering::Relaxed);
-        if on { s.hub.session_started(); } else { s.hub.session_ended(s.bt_busy.load(Ordering::Relaxed)); }
+        if let Some(done) = running.take() {
+            if done.recv_timeout(Duration::from_secs(2)).is_err() {
+                log("the last Wi-Fi iAP tunnel did not end in 2 s: left behind");
+            }
+        }
+        hub.airplay(on, token);
         if on {
             stop = Arc::new(AtomicBool::new(false));
-            tunnel(s.ctl.clone(), s.cfg.clone(), stop.clone());
-            let (bt, session) = (s.bt_stop.clone(), s.airplay.clone());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (c, cf, st) = (ctl.clone(), cfg.clone(), stop.clone());
             std::thread::spawn(move || {
-                std::thread::sleep(BT_RELEASE_AFTER);
-                if session.load(Ordering::Relaxed) {
-                    log("releasing Bluetooth iAP2 link");
-                    bt.store(true, Ordering::Relaxed);
-                }
+                let _ = tunnel(c, cf, st).join();
+                let _ = tx.send(());
             });
-        } else {
-            let _ = s.ctl.request("stop");
+            running = Some(rx);
         }
     }
 }
 
-fn bluetooth(s: Arc<Shared>, hci: String, hci_index: u16, name: String, discoverable: u64) {
-    if let Err(e) = bt_bringup::bring_up(&hci, &name) {
+/// The CarPlay service, as an iAP2 session over Bluetooth uses it: the hook's number for the session it starts goes
+/// to the broker, so AirPlay is credited to this session only.
+struct Numbered<'a> {
+    ctl: Control,
+    hub: &'a Hub,
+    sid: u64,
+}
+
+impl Platform for Numbered<'_> {
+    fn certificate(&mut self) -> Result<Vec<u8>, String> {
+        self.ctl.certificate()
+    }
+    fn sign(&mut self, challenge: &[u8]) -> Result<Vec<u8>, String> {
+        self.ctl.sign(challenge)
+    }
+    fn start_airplay(&mut self) -> Result<AirPlayInfo, String> {
+        let i = self.ctl.start_airplay()?;
+        if let Some(g) = i.gen {
+            self.hub.carplay_token(self.sid, g);
+        }
+        Ok(i)
+    }
+    fn phone_asking(&mut self, asking: bool) {
+        self.hub.phone_asking(self.sid, asking);
+    }
+}
+
+/// One phone's iAP2 session over Bluetooth, session `sid` of the broker's, on a thread of its own (so a session's
+/// stop never waits behind another one's set-up). Its stop flag was made when the broker admitted it.
+fn serve(f: File, sid: u64, hub: Arc<Hub>, ctl: Control, cfg: Arc<Config>) {
+    let stop = hub.iap2_stop(sid);
+    let Ok(w) = f.try_clone() else { return hub.iap2_ended(sid, false) };
+    if stop.load(Ordering::Relaxed) {
+        log("RFCOMM session stopped before it began (another phone was chosen)");
+        return hub.iap2_ended(sid, false);
+    }
+    log("phone connected over RFCOMM");
+    let mut t = FdTransport { r: f, w };
+    let mut p = Numbered { ctl, hub: &hub, sid };
+    let mut session = Session::new(&mut t, &mut p, &cfg);
+    if let Err(e) = session.run(&stop) {
+        log(&format!("session error: {e}"));
+    }
+    let sent = session.carplay_started;
+    drop(session);
+    log("RFCOMM session ended");
+    hub.iap2_ended(sid, sent);
+}
+
+fn serve_thread(f: File, sid: u64, hub: &Arc<Hub>, ctl: &Control, cfg: &Arc<Config>) {
+    let (h, c, cf) = (hub.clone(), ctl.clone(), cfg.clone());
+    std::thread::spawn(move || serve(f, sid, h, c, cf));
+}
+
+/// The page timeout set on the dongle now (HCI Write Page Timeout, slots); 0 before the first page or after a failed
+/// setting.
+static PAGE_TIMEOUT: AtomicU16 = AtomicU16::new(0);
+
+/// Set the page timeout (a nudge pages too, so it gets the normal one); remembered only once hciconfig took it.
+fn set_page_timeout(hci: &str, timeout: u16) {
+    if PAGE_TIMEOUT.load(Ordering::Relaxed) == timeout {
+        return;
+    }
+    let ok = std::process::Command::new("hciconfig").args([hci, "pageto", &timeout.to_string()]).status().is_ok_and(|s| s.success());
+    PAGE_TIMEOUT.store(if ok { timeout } else { 0 }, Ordering::Relaxed);
+}
+
+/// The pager's lines (page, nudge) said again, counted rather than logged (phones::Repeats).
+static PAGER_SAID: std::sync::Mutex<phones::Repeats> = std::sync::Mutex::new(phones::Repeats::new());
+
+/// A pager line about `phone`, unless it says again what the last one on `topic` said (`what`; None: always logged).
+fn pager_log(phone: &[u8; 6], topic: &'static str, what: Option<&str>, line: String) {
+    let line = PAGER_SAID.lock().unwrap_or_else(|e| e.into_inner()).line(phone, topic, what, line);
+    if let Some(l) = line {
+        log(&l);
+    }
+}
+
+/// Page a phone and open iAP2 to it. Each attempt's time and error is logged, the first of a run of the same failure
+/// only: one iPhone never answered the car's page (car, 2026-12-12), and whether a longer page reaches it is still open.
+fn page(hci: &str, phone: [u8; 6], timeout: u16) -> Result<File, Paged> {
+    set_page_timeout(hci, timeout);
+    let who = phones::fmt_addr(&phone);
+    let t = Instant::now();
+    let r = bt::connect_phone(phone);
+    let took = t.elapsed().as_secs_f32();
+    let secs = timeout as f32 * 0.000625;
+    match r {
+        Ok(f) => {
+            pager_log(&phone, "page", None, format!("opened iAP2 to known phone {who} ({took:.1} s, page timeout {secs:.2} s)"));
+            Ok(f)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            pager_log(&phone, "page", Some(&format!("{e}")), format!("known phone {who}: {e}"));
+            Err(Paged::NoIap2)
+        }
+        Err(e) => {
+            let no_answer = matches!(e.raw_os_error(), Some(libc::EHOSTDOWN) | Some(libc::ETIMEDOUT));
+            let errno = e.raw_os_error().unwrap_or(0);
+            pager_log(&phone, "page", Some(&format!("{errno} {timeout}")),
+                format!("known phone {who} not reachable after {took:.1} s (page timeout {secs:.2} s): {e} (errno {errno})"));
+            Err(if no_answer { Paged::NoAnswer } else { Paged::Failed })
+        }
+    }
+}
+
+/// Nudge an Android phone into Android Auto's wireless set-up (android.rs): open and close its headset gateway, then
+/// wait for its set-up. (reached its gateway, its set-up came) Logged as a page is: the first of a run of nudges that
+/// came to nothing in full, the rest counted.
+fn nudge(hub: &Hub, phone: [u8; 6], chosen: bool) -> (bool, bool) {
+    const NO_SETUP: &str = "no setup";
+    let who = phones::fmt_addr(&phone);
+    let since = Instant::now();
+    // the last nudge came to nothing: this one's start is logged only if it ends otherwise (its last line says so)
+    let again = PAGER_SAID.lock().unwrap_or_else(|e| e.into_inner()).last_was(&phone, "nudge", NO_SETUP);
+    let link = match bt::nudge_headset(phone) {
+        Ok((link, ch)) => {
+            if !again {
+                log(&format!("android: nudged {who} (its headset gateway, channel {ch}, held until its set-up comes, {} s at most)",
+                    android::HEADSET_HOLD.as_secs()));
+            }
+            link
+        }
+        Err(e) => {
+            pager_log(&phone, "nudge", Some(&format!("{e}")), format!("android: {who} not nudged: {e}"));
+            return (false, false);
+        }
+    };
+    let opened = Instant::now();
+    let soon = hub.aa.wait_arrival_since(&phone, since, opened + android::HEADSET_HOLD);
+    drop(link);
+    let held = opened.elapsed().as_secs_f32();
+    // A phone chosen on the screen is nudged again sooner. The Pixel opened its setup within 0.5 s of each nudge that
+    // worked, and once only on the second, which came 15 s after the first (car, 2026-12-12).
+    let came = soon || hub.aa.wait_arrival_since(&phone, since, opened + Duration::from_secs(if chosen { 6 } else { 12 }));
+    if came {
+        pager_log(&phone, "nudge", None, format!("android: {who}'s headset gateway closed after {held:.1} s{}",
+            if soon { ": its set-up came" } else { "; its set-up came after" }));
+    } else {
+        pager_log(&phone, "nudge", Some(NO_SETUP), format!("android: {who}'s headset gateway closed after {held:.1} s; it did not \
+            open the setup (Android Auto's wireless mode off, or the phone busy)"));
+    }
+    (true, came)
+}
+
+/// bt_bringup::bring_up's steps, each timed: one of the steps after the firmware sometimes waits out the kernel's 10 s
+/// HCI timeout (wcpd's start took 10 s here in the car on 2026-12-12; in another start, wcp-init's firmware step), and
+/// the log says which. Visible (`piscan`) only while new pairings are accepted.
+fn bluetooth_up(hci: &str, name: &str, visible: bool) -> std::io::Result<()> {
+    let class = format!("0x{:06x}", bt_bringup::CLASS_OF_DEVICE);
+    let eir: String = bt_bringup::eir_bytes(name).iter().map(|b| format!("{b:02x}")).collect();
+    let started = Instant::now();
+    let scan = if visible { "piscan" } else { "pscan" };
+    for args in [vec![hci, "up"], vec![hci, "class", class.as_str()], vec![hci, "name", name], vec![hci, "inqdata", eir.as_str()], vec![hci, scan]] {
+        let t = Instant::now();
+        let status = std::process::Command::new("hciconfig").args(&args).status()?;
+        let took = t.elapsed();
+        if took > Duration::from_millis(1500) {
+            log(&format!("Bluetooth: hciconfig {} took {:.1} s", args[1..].join(" ").chars().take(24).collect::<String>(), took.as_secs_f32()));
+        }
+        if !status.success() {
+            return Err(std::io::Error::other(format!("hciconfig {:?} failed: {status}", &args[1..])));
+        }
+    }
+    log(&format!("Bluetooth up in {:.1} s", started.elapsed().as_secs_f32()));
+    Ok(())
+}
+
+/// The reconnect loop: the broker's plan, carried out. An admitted link is served on a thread of its own.
+fn reach_phones(hub: Arc<Hub>, hci: String, ctl: Control, cfg: Arc<Config>) {
+    loop {
+        match hub.plan() {
+            Action::Wait(d) => hub.sleep(d),
+            Action::Page { phone, timeout } => match page(&hci, phone, timeout) {
+                Ok(f) => {
+                    hub.paged(phone, Paged::Opened);
+                    if let Some(sid) = hub.link_in(phone, Link::Iap2, false) {
+                        serve_thread(f, sid, &hub, &ctl, &cfg);
+                    }
+                }
+                Err(r) => hub.paged(phone, r),
+            },
+            Action::Nudge { phone, chosen } => {
+                set_page_timeout(&hci, broker::PAGE_NORMAL);
+                let (reached, came) = nudge(&hub, phone, chosen);
+                hub.nudged(phone, reached, came);
+            }
+        }
+    }
+}
+
+fn bluetooth(hub: Arc<Hub>, ctl: Control, cfg: Arc<Config>, hci: String, name: String, aa: Option<android::Wifi>) {
+    let index: u16 = hci.trim_start_matches("hci").parse().unwrap_or(0);
+    let open = hub.pairing_open.load(Ordering::Relaxed);
+    if let Err(e) = bluetooth_up(&hci, &name, open) {
         log(&format!("Bluetooth bring-up failed: {e}"));
         std::process::exit(4);
     }
-    let hub = s.hub.clone();
-    if let Err(e) = bt::keep_link_keys(hci_index, move |a| hub.paired(a)) {
+    let (h, k) = (hub.clone(), hub.clone());
+    if let Err(e) = bt::keep_link_keys(index, move |a| k.accepts_key(a), move |a| h.paired(a)) {
         log(&format!("pairing storage unavailable: {e}"));
     }
     static NEVER: AtomicBool = AtomicBool::new(false);
+    let (h, gate) = (hub.clone(), hub.pairing_open.clone());
     std::thread::spawn(move || {
-        if let Err(e) = ssp_agent::run(hci_index, &NEVER) { log(&format!("pairing agent exited: {e}")); }
-    });
-    std::thread::spawn(|| {
-        if let Err(e) = sdp_server::run(RFCOMM_CHANNEL, &NEVER) { log(&format!("SDP server exited: {e}")); }
-    });
-    log(&format!("discoverable as {name}"));
-    // Pairing is automatic, so stop being discoverable once a phone is known and time has passed.
-    let hub = s.hub.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(discoverable));
-        if hub.known() {
-            let _ = std::process::Command::new("hciconfig").args([hci.as_str(), "pscan"]).status();
-            log("no longer discoverable; known phones can still connect");
+        if let Err(e) = ssp_agent::run(index, &NEVER, open, gate, move |a, code| h.pairing_seen(a, code)) {
+            log(&format!("pairing agent exited: {e}"));
         }
     });
-
-    let (tx, rx) = channel::<File>();
-    let busy = s.bt_busy.clone();
-    let accepted = tx.clone();
-    std::thread::spawn(move || loop {
-        match rfcomm::accept_one(RFCOMM_CHANNEL, &NEVER) {
-            Ok(Some(f)) => { let _ = accepted.send(f); }
-            Ok(None) => return,
+    let records = android::all_records(RFCOMM_CHANNEL, aa.is_some());
+    std::thread::spawn(move || {
+        if let Err(e) = sdp::run(records, &NEVER) {
+            log(&format!("SDP server exited: {e}"));
+        }
+    });
+    if let Some(w) = aa {
+        log(&format!("android: Android Auto offered on RFCOMM channel {} (the phone is sent to {}:{})", android::AA_CHANNEL, w.ip, w.port));
+        let h = hub.clone();
+        std::thread::spawn(move || android::serve(w, h));
+    }
+    let listener = match bt::listen(RFCOMM_CHANNEL) {
+        Ok(l) => l,
+        Err(e) => {
+            log(&format!("RFCOMM listen on channel {RFCOMM_CHANNEL} failed: {e}"));
+            std::process::exit(4);
+        }
+    };
+    log(&format!("{name}: {}", if open { "visible, open to new pairings" } else { "known phones can connect; new pairings from Add phone" }));
+    hub.bluetooth_ready();
+    {
+        let (h, hci, c, cf) = (hub.clone(), hci.clone(), ctl.clone(), cfg.clone());
+        std::thread::spawn(move || reach_phones(h, hci, c, cf));
+    }
+    loop {
+        match bt::accept(&listener) {
+            Ok((f, Some(peer))) => {
+                if let Some(sid) = hub.link_in(peer, Link::Iap2, true) {
+                    serve_thread(f, sid, &hub, &ctl, &cfg);
+                }
+            }
+            Ok((_, None)) => log("an iAP2 link without a peer address: closed"),
             Err(e) => {
                 log(&format!("RFCOMM accept failed: {e}"));
                 std::thread::sleep(Duration::from_secs(1));
             }
         }
-    });
-    {
-        let (busy, airplay, hub) = (busy.clone(), s.airplay.clone(), s.hub.clone());
-        // Try the known phones at once, most recently used first (only the chosen one after a switch), then
-        // back off. A first try only after 15 s put most of the start-up time (Bluetooth up to RFCOMM open)
-        // into this wait. A switch on the App-Connect screen cuts the wait short.
-        std::thread::spawn(move || {
-            let mut failures = 0usize;
-            loop {
-                let phones = hub.candidates();
-                if !busy.load(Ordering::Relaxed) && !airplay.load(Ordering::Relaxed) && !phones.is_empty() {
-                    let mut opened = false;
-                    for phone in phones {
-                        if busy.load(Ordering::Relaxed) || airplay.load(Ordering::Relaxed) { opened = true; break; }
-                        match bt::connect_phone(phone) {
-                            Ok(f) => {
-                                log(&format!("opened iAP2 to known phone {}", phones::fmt_addr(&phone)));
-                                let _ = tx.send(f);
-                                opened = true;
-                                break;
-                            }
-                            Err(e) => log(&format!("known phone {} not reachable: {e}", phones::fmt_addr(&phone))),
-                        }
-                    }
-                    failures = if opened { 0 } else { failures + 1 };
-                }
-                hub.sleep(reconnect_delay(failures));
-            }
-        });
-    }
-    for f in rx {
-        let Ok(w) = f.try_clone() else { continue };
-        if let Some(phone) = bt::peer_of(&f) {
-            if !s.hub.allowed(&phone) {
-                log(&format!("{} refused: another phone was chosen on the screen", phones::fmt_addr(&phone)));
-                continue;
-            }
-            bt::save_phone(phone);
-            s.hub.phone_connected(phone);
-        }
-        busy.store(true, Ordering::Relaxed);
-        log("phone connected over RFCOMM");
-        serve(FdTransport { r: f, w }, &s);
-        log("RFCOMM session ended");
-        busy.store(false, Ordering::Relaxed);
-        s.hub.bt_ended(s.airplay.load(Ordering::Relaxed));
     }
 }
 
@@ -266,7 +425,6 @@ fn main() {
     let e = read_env(&path);
     let get = |k: &str, d: &str| e.get(k).cloned().unwrap_or_else(|| d.to_string());
     let hci = get("WCP_HCI", "hci0");
-    let hci_index: u16 = hci.trim_start_matches("hci").parse().unwrap_or(0);
     let test_socket = e.get("WCP_TEST_SOCKET").cloned();
     let iface = get("WCP_IFACE", "wlan1");
     let name = get("WCP_NAME", "RCD 330");
@@ -293,7 +451,46 @@ fn main() {
         log("access point settings are missing");
         std::process::exit(2);
     }
-    let cfg = Arc::new(Config { name: name.clone(), bt_mac, ap });
+    // Route guidance and now playing for the car's cluster (cluster.rs): declared to the iPhone inside AirPlay
+    // only while a program listens on the socket.
+    let cluster = cluster::Settings {
+        on: get("WCP_CLUSTER", "1") == "1",
+        now_playing: get("WCP_CLUSTER_NOWPLAYING", "1") == "1",
+        sock: cluster::SOCK.into(),
+        state: cluster::STATE_DIR.into(),
+    };
+    log(&if cluster.on {
+        format!("cluster: route guidance{} for a listener on {}", if cluster.now_playing { " and now playing" } else { "" }, cluster.sock.display())
+    } else {
+        "cluster: off (WCP_CLUSTER=0)".to_string()
+    });
+    // Wireless Android Auto (android.rs): the access point's details for the phone, and where it connects.
+    let aa = if get("WCP_ANDROID", "0") != "1" {
+        log("android: off (WCP_ANDROID=0)");
+        None
+    } else {
+        let wifi = |bssid: String| android::Wifi {
+            ssid: ap.ssid.clone(), psk: ap.psk.clone(), bssid, ip: get("WCP_IP", "192.168.43.1"), port: get("WCP_AA_PORT", "5288").parse().unwrap_or(5288),
+        };
+        match android::bssid(&iface) {
+            Some(bssid) => Some(wifi(bssid)),
+            None if test_socket.is_some() => Some(wifi("02:00:00:00:00:02".into())),
+            None => {
+                log(&format!("android: no address for {iface}: Android Auto off"));
+                None
+            }
+        }
+    };
+    let cfg = Arc::new(Config { name: name.clone(), bt_mac, ap, cluster });
+
+    // The broker first, so the screen has ui-state ("starting") and ui.sock while the CarPlay service comes up.
+    let window = Duration::from_secs(get("WCP_DISCOVERABLE_SECS", "300").parse().unwrap_or(300));
+    let settings = broker::Settings { btname: name.clone(), window, android: aa.is_some(), pair_at_start: get("WCP_PAIR_AT_START", "0") == "1" };
+    let hub = Hub::new(&hci, &iface, settings, test_socket.is_none());
+    {
+        let h = hub.clone();
+        std::thread::spawn(move || h.serve());
+    }
 
     mkfifo(TO_IAP);
     mkfifo(FROM_IAP);
@@ -305,40 +502,37 @@ fn main() {
             std::process::exit(3);
         }
     };
-
-    let discoverable = get("WCP_DISCOVERABLE_SECS", "300").parse().unwrap_or(300);
-    let hub = ui::Hub::new(&hci, &iface, discoverable);
-    let shared = Arc::new(Shared {
-        ctl, cfg, hub: hub.clone(),
-        airplay: Arc::new(AtomicBool::new(false)),
-        bt_stop: Arc::new(AtomicBool::new(false)),
-        bt_busy: Arc::new(AtomicBool::new(false)),
-    });
+    hub.set_control(ctl.clone());
     {
-        // A switch on the App-Connect screen ends the running session, over Wi-Fi and Bluetooth.
-        let (ctl, bt_stop) = (shared.ctl.clone(), shared.bt_stop.clone());
-        let stop: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            bt_stop.store(true, Ordering::Relaxed);
-            let _ = ctl.request("stop");
+        let (h, c, cfg) = (hub.clone(), ctl.clone(), cfg.clone());
+        std::thread::spawn(move || follow_airplay(events, h, c, cfg));
+    }
+
+    // Emulator only: the Android Auto setup on a local socket, as the phone would run it over RFCOMM, from TEST_ANDROID.
+    if let (Some(p), Some(w)) = (e.get("WCP_TEST_AA_SOCKET").cloned(), aa.clone()) {
+        let _ = fs::remove_file(&p);
+        let l = UnixListener::bind(&p).expect("bind Android Auto test socket");
+        let h = hub.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                android::take(File::from(OwnedFd::from(c)), TEST_ANDROID, &w, &h);
+            }
         });
-        std::thread::spawn(move || hub.serve(stop));
     }
-    {
-        let s = shared.clone();
-        std::thread::spawn(move || follow_airplay(events, s));
-    }
-
     if let Some(p) = test_socket {
         let _ = fs::remove_file(&p);
         let l = UnixListener::bind(&p).expect("bind test socket");
         log("test transport ready");
+        hub.bluetooth_ready(); // no Bluetooth to bring up: ready at once
+        // As a phone's RFCOMM link is taken (bluetooth()), under the broker, from TEST_IPHONE.
         for c in l.incoming().flatten() {
-            let w = c.try_clone().expect("clone");
-            serve(FdTransport { r: File::from(OwnedFd::from(c)), w: File::from(OwnedFd::from(w)) }, &shared);
+            if let Some(sid) = hub.link_in(TEST_IPHONE, Link::Iap2, true) {
+                serve(File::from(OwnedFd::from(c)), sid, hub.clone(), ctl.clone(), cfg.clone());
+            }
         }
         return;
     }
-    bluetooth(shared, hci, hci_index, name, discoverable);
+    bluetooth(hub, ctl, cfg, hci, name, aa);
 }
 
 #[cfg(test)]

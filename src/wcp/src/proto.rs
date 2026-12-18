@@ -1,5 +1,6 @@
 //! iAP2 message bodies used by the wireless flow. Layouts follow the public carplayd code and the
 //! message catalog in its `spec.rs`; none of this has been accepted by a real iPhone on this radio.
+use crate::cluster::{self, Features};
 use carplay_iap2_core::message::Tlv;
 
 pub const REQ_CERT: u16 = 0xAA00;
@@ -37,14 +38,21 @@ pub struct AirPlayInfo {
     pub device_id: String,
     pub public_key: String,
     pub source_version: String,
+    /// The CarPlay hook's number for the session its `start` made ours (`ok GEN`); None from an older hook.
+    pub gen: Option<u64>,
 }
 
 fn ids(v: &[u16]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_be_bytes()).collect()
 }
 
-/// IdentificationInformation, omitting any top-level parameter the phone rejected.
-pub fn identification(name: &str, bt_mac: [u8; 6], exclude: &[u16]) -> Vec<u8> {
+/// IdentificationInformation, omitting any top-level parameter the phone rejected. `cluster` adds route
+/// guidance and now playing (cluster.rs): their messages to parameters 6 and 7, and parameter 30 last.
+pub fn identification(name: &str, bt_mac: [u8; 6], exclude: &[u16], cluster: Features) -> Vec<u8> {
+    let mut sent = SENT.to_vec();
+    sent.extend(cluster.sent());
+    let mut received = RECEIVED.to_vec();
+    received.extend(cluster.received());
     let mut out = Tlv::new();
     let mut add = |pid: u16, f: &dyn Fn(&mut Tlv)| {
         if !exclude.contains(&pid) {
@@ -57,8 +65,8 @@ pub fn identification(name: &str, bt_mac: [u8; 6], exclude: &[u16]) -> Vec<u8> {
     add(3, &|t| t.str(3, "0001"));
     add(4, &|t| t.str(4, "0.1.0"));
     add(5, &|t| t.str(5, "1.0"));
-    add(6, &|t| t.bytes(6, &ids(SENT)));
-    add(7, &|t| t.bytes(7, &ids(RECEIVED)));
+    add(6, &|t| t.bytes(6, &ids(&sent)));
+    add(7, &|t| t.bytes(7, &ids(&received)));
     add(8, &|t| t.u8v(8, 0)); // Bluetooth link: this accessory provides no power to the phone
     add(9, &|t| t.u16v(9, 0));
     add(12, &|t| t.str(12, "en"));
@@ -87,6 +95,9 @@ pub fn identification(name: &str, bt_mac: [u8; 6], exclude: &[u16]) -> Vec<u8> {
         g.none(4);
         t.bytes(24, &g.0);
     });
+    if cluster.nav {
+        add(cluster::RG_COMPONENT_PARAM, &|t| t.bytes(cluster::RG_COMPONENT_PARAM, &cluster::rg_component()));
+    }
     out.0
 }
 
@@ -135,9 +146,46 @@ pub fn find_param(mut b: &[u8], pid: u16) -> Option<&[u8]> {
     None
 }
 
+/// A body's top-level parameters for the log: a short value (a flag or a state, 2 bytes at most) in hex, a longer
+/// one by its length only. The phone's identifiers (its Bluetooth address and USB serial, strings in 0x4300 and
+/// 0x4E0E) never reach the log, nor the card's copy of it.
+pub fn param_summary(mut b: &[u8]) -> String {
+    let mut out = Vec::new();
+    while b.len() >= 4 {
+        let len = u16::from_be_bytes([b[0], b[1]]) as usize;
+        let id = u16::from_be_bytes([b[2], b[3]]);
+        if len < 4 || len > b.len() {
+            break;
+        }
+        let v = &b[4..len];
+        out.push(if v.len() <= 2 { format!("{id}={}", crate::control::hex(v)) } else { format!("{id}=({} bytes)", v.len()) });
+        b = &b[len..];
+    }
+    if !b.is_empty() {
+        out.push(format!("({} bytes not parsed)", b.len()));
+    }
+    if out.is_empty() { "none".into() } else { out.join(" ") }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn param_summary_keeps_flags_and_leaves_identifiers_out() {
+        // 0x4E0E: the Bluetooth address and the USB transport id, as strings
+        let mut b = vec![0, 21, 0, 0];
+        b.extend_from_slice(b"AA:BB:CC:DD:EE:FF");
+        b.extend_from_slice(&[0, 9, 0, 1]);
+        b.extend_from_slice(b"usb-1");
+        let s = param_summary(&b);
+        assert_eq!(s, "0=(17 bytes) 1=(5 bytes)");
+        assert!(!s.contains("AA") && !s.contains("41413a"));
+        // flags and states as they are
+        assert_eq!(param_summary(&[0x00, 0x05, 0x00, 0x00, 0x01, 0x00, 0x04, 0x00, 0x02]), "0=01 2=");
+        assert_eq!(param_summary(&[]), "none");
+        assert_eq!(param_summary(&[0x00, 0x05, 0x00, 0x00, 0x01, 0x00, 0x40, 0x00, 0x01]), "0=01 (4 bytes not parsed)");
+    }
 
     fn ap() -> Ap {
         Ap { ssid: "S".into(), psk: "password".into(), channel: 36, ips: vec!["192.168.43.1".into()] }
@@ -145,7 +193,7 @@ mod tests {
 
     #[test]
     fn identification_declares_every_wireless_message() {
-        let b = identification("Car", [1, 2, 3, 4, 5, 6], &[]);
+        let b = identification("Car", [1, 2, 3, 4, 5, 6], &[], Features::NONE);
         assert_eq!(find_param(&b, 6).unwrap(), &[0x43, 0x01, 0x57, 0x03]);
         assert_eq!(find_param(&b, 7).unwrap(), &[0x43, 0x00, 0x4E, 0x0D, 0x4E, 0x0E, 0x57, 0x02]);
         let bt = find_param(&b, 17).unwrap();
@@ -154,8 +202,28 @@ mod tests {
     }
 
     #[test]
+    fn route_guidance_and_now_playing_are_added_after_the_own_messages() {
+        let plain = identification("Car", [1, 2, 3, 4, 5, 6], &[], Features::NONE);
+        assert!(find_param(&plain, 30).is_none());
+        let b = identification("Car", [1, 2, 3, 4, 5, 6], &[], Features { nav: true, np: true });
+        assert_eq!(find_param(&b, 6).unwrap(), &[0x43, 0x01, 0x57, 0x03, 0x52, 0x00, 0x52, 0x03, 0x50, 0x00, 0x50, 0x02]);
+        assert_eq!(
+            find_param(&b, 7).unwrap(),
+            &[0x43, 0x00, 0x4E, 0x0D, 0x4E, 0x0E, 0x57, 0x02, 0x52, 0x01, 0x52, 0x02, 0x52, 0x04, 0x50, 0x01]
+        );
+        assert_eq!(find_param(&b, 30).unwrap(), cluster::rg_component().as_slice());
+        // everything else as before, parameter 30 last
+        let tail = cluster::rg_component().len() + 4;
+        assert_eq!(&b[b.len() - tail..b.len() - tail + 4], &[(tail >> 8) as u8, tail as u8, 0, 30]);
+        assert_eq!(find_param(&b, 24), find_param(&plain, 24));
+        let nav = identification("Car", [0; 6], &[], Features { nav: true, np: false });
+        assert_eq!(find_param(&nav, 7).unwrap().len(), 14);
+        assert!(find_param(&nav, 30).is_some());
+    }
+
+    #[test]
     fn rejected_parameters_are_removed() {
-        let b = identification("Car", [0; 6], &[20]);
+        let b = identification("Car", [0; 6], &[20], Features::NONE);
         assert!(find_param(&b, 20).is_none());
         assert!(find_param(&b, 24).is_some());
     }
@@ -171,7 +239,7 @@ mod tests {
 
     #[test]
     fn start_session_layout() {
-        let i = AirPlayInfo { port: 7000, device_id: "AA".into(), public_key: "PK".into(), source_version: "280.33.11".into() };
+        let i = AirPlayInfo { port: 7000, device_id: "AA".into(), public_key: "PK".into(), source_version: "280.33.11".into(), gen: None };
         let b = start_session(&ap(), &i);
         let w = find_param(&b, 1).unwrap();
         assert_eq!(find_param(w, 3).unwrap(), b"192.168.43.1\0");
