@@ -47,6 +47,8 @@ ${CROSS_COMPILE}strip --strip-unneeded /w/stage/libwcp-carplay.so
 ${CROSS_COMPILE}gcc -shared -fPIC -O2 -Wall -Wextra -Wno-unused-parameter -o /w/stage/libwcp-appconnect.so /p/src/libwcp-appconnect/wcp_appconnect.c -ldl -lpthread -lrt
 ${CROSS_COMPILE}strip --strip-unneeded /w/stage/libwcp-appconnect.so
 bash /p/scripts/build_radio_libs.sh "$CROSS_COMPILE" /w/stage
+# Wired CarPlay's route guidance and now playing in ipodservice (docs/how-it-works.md, "The car's cluster").
+bash /p/scripts/build_cpnav.sh "$CROSS_COMPILE" /w/stage
 # The video player (docs/carplay-video.md).
 bash /p/scripts/build_vp_player.sh "$CROSS_COMPILE" /w/dl/mbedtls.tar.bz2 /w/mbedtls /w/stage/bin/vp-player
 # AirPlay screen mirroring (docs/mirroring.md).

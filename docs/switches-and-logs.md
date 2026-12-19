@@ -45,6 +45,8 @@ stock also writes at every start; this project writes them at most 10 times per 
 - **Three radio-app starts in a row whose screen never appears:** stock radio app until `wcp-radio-on`.
 - **Three App-Connect starts that never reach the screen:** stock App-Connect.
 - **Three System information screens that never finished drawing:** stock Settings until `wcp-info-on`.
+- **Three `ipodservice` starts in a row that do not last 90 seconds** (`ipod-fails`): the stock `ipodservice`,
+  without wired CarPlay's route guidance and now playing, until a `wcp-on` card.
 - **`wcpd` exiting five times in a row** (`WCP_MAX_DAEMON_RESTARTS`) within one plug-in: it is not started again
   until the next plug-in, standby or start. A run of at least 10 minutes starts the count again, so only a quick
   crash loop stops it. Each exit removes `/tmp/run/wcp/ui-state`, so App-Connect never shows a dead `wcpd`'s state.
@@ -81,6 +83,7 @@ first is looked at (`sdcard0/p1`, `usbstorage1/p1`).
 | `hostapd.log` | Phones joining and leaving the access point |
 | `radio.log`, `appconnect.log`, `info.log`, `ssh.log` | The radio app, App-Connect, Settings and SSH |
 | `car.log` | `wcp-car`: the MCU bridge's status, route guidance for the cluster, the AUDIO page's lines, RDS counts and the station's texts ([cluster-and-rds.md](cluster-and-rds.md)) |
+| `cpnav.log` | Wired CarPlay's route guidance and now playing in `ipodservice`: how it started (or why stock), each link's steps, the first three of each message in hex, and at the link's end how many went to the cluster ([how-it-works.md](how-it-works.md#wired-carplay)). `ipodservice` starts before the logs are rotated, so this start's first lines are at the end of `cpnav.log.1` |
 | `vp-player.log` | The video player, one block per video: proxy, TLS, relay requests, pipeline, screen, sound, and the details of any crash ([carplay-video.md](carplay-video.md)) |
 | `dmesg.txt`, `dmesg.prev.txt` | Kernel messages from this start and the previous one |
 | `state.txt` | Modules, network, Wi-Fi, Bluetooth (with its page timeout and class), processes, memory and storage |
@@ -147,6 +150,8 @@ Two of them can also come from a card, below.
 | `WCP_PROJECTING_FILES` | `/tmp/run/wcp/projecting` | Files that say a phone is projecting, each `<pid> <1\|0> ...`: no log copies to a card while one holds a `1` from a live process. The CarPlay hook writes the first; an add-on adds its own (desay-aa: Android Auto on screen) |
 | `WCP_RADIO`, `WCP_APPCONNECT`, `WCP_HOTPLUG`, `WCP_INFO` | `1` | The radio, App-Connect, plug-in and System information features |
 | `WCP_CLUSTER`, `WCP_CLUSTER_NOWPLAYING` | `1`, `1` | CarPlay route guidance and now playing for the car's cluster, asked for while `wcp-car` or the desay-aa add-on listens ([how-it-works.md](how-it-works.md#the-cars-cluster)) |
+| `WCP_CLUSTER_WIRED` | `1` | The same for CarPlay over the cable (`ipodservice` with `libwcp-cpnav.so`, [how-it-works.md](how-it-works.md#wired-carplay)); `0`, or `WCP_CLUSTER=0`, keeps `ipodservice` entirely stock from its next start |
+| `WCP_RDS_LINE` | `1` | The station's RadioText on a line under its name in the radio app ([radio-stations.md](radio-stations.md#the-rds-text-line)); `0` leaves it out from the next radio start |
 | `WCP_CAR`, `WCP_MCU_BRIDGE` | `1`, `0` | `wcp-car`, the car side: route guidance and the track in the cluster, RDS for the radio app, the car's data. All of it needs the bridge in the patched radio.bin, and a build with `WCP_RADIO_BIN=1` sets `WCP_MCU_BRIDGE=1`. Its other settings are in [cluster-and-rds.md](cluster-and-rds.md#running) |
 | `WCP_UI_PHONES`, `WCP_UI_ADD_PHONE`, `WCP_UI_FORGET`, `WCP_UI_IDLE` | `Phones`, `+ Add phone`, `Forget this phone?`, `CarPlay` | App-Connect labels |
 | `WCP_UI_SCREEN` | `1` | App-Connect's Phones screen ([phones-screen.md](phones-screen.md)); `0` for the Phones button and list |

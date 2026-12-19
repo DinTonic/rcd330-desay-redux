@@ -46,6 +46,8 @@ switch the update keeps the stock `radio.bin`, and `wcp.conf` is unchanged.
 
 ## Tests
 
-`tests/` runs without a radio: the image checks, the station-list parser (`test_stations.c`), and shell tests of
-`wcp-init` (re-plug, radio and App-Connect mounts). The emulator tests are in [testing.md](testing.md). The radio
-MCU tools have their own tests: `scripts/test_mcu.sh` ([radio-mcu.md](radio-mcu.md#tests)).
+`tests/` runs without a radio: the image checks, the station-list parser (`test_stations.c`), the host C tests
+(`tests/c/run.sh`), shell tests of `wcp-init` (re-plug, radio and App-Connect mounts, the `wcp-car` loop) and of the
+`ipodservice` wrapper, and `libwcp-cpnav.so` against the radio's own libiAP2 (`tests/cpnav/run.sh`). The emulator tests
+are in [testing.md](testing.md). The radio MCU tools have their own tests: `scripts/test_mcu.sh`
+([radio-mcu.md](radio-mcu.md#tests)).

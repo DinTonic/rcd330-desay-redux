@@ -16,3 +16,5 @@ in_tools python3 -I /p/scripts/package.py "/fw/$(basename "$FIRMWARE")" /w/fw/sv
 in_tools python3 -I /p/tests/test_package.py "/fw/$(basename "$FIRMWARE")" /out
 # wcp-init and the wrapper with stubbed hardware: plug-in, standby, restarts, settings order (about 2 minutes).
 in_tools sh /p/tests/test_wcp_init_replug.sh /p
+# The ipodservice wrapper: when the stock service runs plain, and when with libwcp-cpnav.so (a few seconds).
+in_tools sh /p/tests/test_ipodservice.sh /p

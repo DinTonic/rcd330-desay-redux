@@ -25,7 +25,7 @@ MEDIA="/media/sdcard0 /media/sdcard0/p1 /media/sdcard1 /media/hub_sdcard0 /media
 # Logs on /storage. Each file is capped: the first WCP_LOG_CAP_KB of a start is kept as .first, the
 # latest as .prev plus the live file. At the next start the three are merged into .1 (first part plus the
 # end), and wcp.log also keeps .2. Worst case for everything together is about 3 MB with the default cap.
-LOGS="wcp.log carplay.log hostapd.log carplayservice.log ssh.log appconnect.log radio.log info.log vp-player.log mirror.log car.log"
+LOGS="wcp.log carplay.log hostapd.log carplayservice.log ssh.log appconnect.log radio.log info.log vp-player.log mirror.log car.log cpnav.log"
 # Optional hooks in $W/hooks (a local build's additions; none in the standard image) may name more logs.
 [ -f "$W/hooks/logs" ] && LOGS="$LOGS $(cat "$W/hooks/logs")"
 CAP=$((${WCP_LOG_CAP_KB:-128} * 1024))
@@ -492,7 +492,7 @@ watch_cards() {
             if [ -e "$m/wcp-off" ]; then
                 [ -e "$D/wcp-off" ] || { : > "$D/wcp-off"; sync; }
             elif [ -e "$m/wcp-on" ] && [ -e "$D/wcp-off" -o -s "$D/failcount" ]; then
-                rm -f "$D/wcp-off"; echo 0 > "$D/failcount"; sync
+                rm -f "$D/wcp-off"; echo 0 > "$D/failcount"; rm -f "$D/ipod-fails"; sync
             fi
             # The driver-disk rule alone. Off takes effect at once; on from the next start.
             if [ -e "$m/wcp-hotplug-off" ]; then

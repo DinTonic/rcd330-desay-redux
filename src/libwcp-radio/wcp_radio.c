@@ -25,6 +25,11 @@
  * 3. Logos. The tile's Text_2 is set through SkObjectNodePrivate::SetPropertyValue (vtable, filled by symbol).
  *    That gives the tile's node; a plane from the radio's own Btn_Back_Prefab is added to it once and its texture
  *    set to the station's logo, loaded once per file from the card. With the card out the logos are hidden.
+ * 4. The RDS text line. The stock app gets only the station's 8-character RDS name; a program that decodes RDS
+ *    itself (wcp-car) writes the station's RadioText to a small file (rds_line.h). A line of the app's own text
+ *    prefab (Text_Content), added once per main dialog next to Text_PS_Name and one line under it, shows it on FM
+ *    while a PS is shown. It is redrawn on the UI thread when the header changes (apply_header) and when the file
+ *    changes (a watcher posts WCP_RDS). WCP_RDS_LINE=0 in the settings files leaves it out.
  *
  * The card is only read: two text files and PNGs, all size-capped, logo names without '/' and nothing run.
  * Nothing in the radio's code or memory is written except the exchanger's own strings through std::string.
@@ -42,8 +47,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <glob.h>
 #include <unistd.h>
 #include "stations.h"
+#include "rds_line.h"
 
 #define LOG_PATH "/storage/data/wcp/radio.log"     /* capped by wcp-init */
 #define FAILS_PATH "/storage/data/wcp/radio-fails" /* starts whose UI never ran, in a row */
@@ -54,6 +61,7 @@
 #define WCP_LOGOS 0x5711                           /* our event: put logos on the tiles (UI thread) */
 #define WCP_RELOAD 0x5712                          /* our event: the station list changed */
 #define WCP_BEAT 0x5713                            /* our event: the UI thread is alive (hang watchdog) */
+#define WCP_RDS 0x5714                             /* our event: the RDS file changed */
 #define HANG_SECS 30                               /* a beat not handled for this long: the UI thread is stuck */
 #define MAX_TILES 64 /* exchangers: the main strip (15) and the store/delete preset dialogs */
 #define MAX_TEX 64
@@ -332,7 +340,9 @@ static void header_synced(void) {
     ((void (*)(void *, int))VF(ctl_band, 0x8c))(ctl_band, hl_now ? ALIGN_CENTER : ALIGN_RIGHT); /* SetHorizontalAlign */
 }
 
-/* What the three header lines show now, from what the stock app last set. */
+static void rds_apply(void);
+
+/* What the three header lines show now, from what the stock app last set; and the RDS line under them. */
 static void apply_header(void) {
     struct station s; char small[40]; int freq;
     if (!ctl_band || st_band < 0 || !st_freq[0] || applying) return;
@@ -362,6 +372,7 @@ static void apply_header(void) {
     }
     header_synced();
     applying = 0;
+    rds_apply();
 }
 
 /* Each RDS name heard, once per frequency, in the log: the names to put in stations.txt (docs/radio-stations.md). */
@@ -731,6 +742,106 @@ int _ZN19SkObjectNodePrivate16SetPropertyValueEPKcRK17SkPropertyVariant17SkPrope
     return r;
 }
 
+/* ---- 4. the RDS text line ---- */
+
+/* An instance of the app's own text prefab, beside Text_PS_Name and one line under it (SW0317: the frequency and PS
+ * lines are 48 px apart, 37 px a unit), as wide as the space between the < and > buttons (x -9 to 9) and aligned as
+ * the PS line. Text_PS_Name itself is one line cut with an ellipsis, so the text cannot go there; a copy of its node
+ * (kzuObjectNodeCopy) crashed the app when drawn. Made only once there is something to show, so without an RDS file
+ * the screen is as before. Its SkObjectNode wrapper is never released, as the logos' (released while drawn, they
+ * crashed the app). */
+#define RDS_NODE "WCP_RDS_Text"
+#define RDS_PREFAB "kzb://VW_MP2017/Prefabs/Text_Content"
+#define RDS_DY 0.62f
+#define RDS_WIDTH 15.5f
+static int rds_on;                            /* WCP_RDS_LINE, read in init() */
+static char rds_path[128] = RDS_FILE_DEFAULT; /* WCP_RDS_FILE in the environment (tests), else the default */
+static int rds_failed;                        /* per dialog: making the line failed; not tried again */
+static int rds_said;                          /* per dialog: the first text shown was logged */
+static void *rds_node_last;                   /* per dialog: the node rds_shown was set on */
+static char rds_shown[RDS_LINE_MAX];
+
+/* Our line's Kanzi node, under the PS line's parent; made if there is none and `make` is set. */
+static void *rds_line_node(int make) {
+    void *(*get_parent)(void *) = sym("kzuObjectNodeGetParent");
+    unsigned (*count)(void *) = sym("kzuObjectNodeGetChildCount");
+    void *(*child)(void *, unsigned) = sym("kzuObjectNodeGetChildAtIndex");
+    void *(*make_fn)(const char *, const char *) = sym("_ZN15SkObjectNodePtr26InstanceFromPrefabTemplateEPKcS1_");
+    int (*set_name)(void *, const char *) = sym("kzuObjectNodeSetName");
+    int (*add_at)(void *, unsigned, void *) = sym("kzuObjectNodeAddChildAtIndex");
+    void (*get_srt)(void *, void *, float *, float *, float *) = sym("kzuObjectNodeGetMatrix4x4PropertyDefaultSRT");
+    int (*set_srt)(void *, void *, const float *, const float *, const float *) = sym("kzuObjectNodeSetMatrix4x4SRTProperty");
+    int (*set_float)(void *, void *, float) = sym("kzuObjectNodeSetFloatProperty");
+    int (*get_int)(void *, void *) = sym("kzuObjectNodeGetIntPropertyDefault");
+    int (*set_int)(void *, void *, int) = sym("kzuObjectNodeSetIntProperty");
+    void *tr = ptype_global("KZU_PROPERTY_TYPE_TRANSFORMATION"), *lw = ptype_global("KZU_PROPERTY_TYPE_LAYOUT_WIDTH");
+    void *ha = ptype_global("KZU_PROPERTY_TYPE_TEXT__HORIZONTAL_ALIGNMENT");
+    void *ps = kzu(node_ps), *parent, *line, *sk;
+    float s[3], r[3], t[3], ls[3], lr[3], lt[3];
+    unsigned i, n, at;
+    if (!ps || !get_parent || !count || !child || !(parent = get_parent(ps))) return NULL;
+    if ((line = k_child(parent, RDS_NODE)) || !make || rds_failed) return line;
+    rds_failed = 1; /* until the line is in */
+    if (!make_fn || !set_name || !add_at || !get_srt || !set_srt || !set_float || !tr || !lw) {
+        wlog("RDS line: a Kanzi function is missing; no line");
+        return NULL;
+    }
+    n = count(parent);
+    for (i = 0, at = n; i < n; i++)
+        if (child(parent, i) == ps) at = i + 1;
+    if (!(sk = make_fn(RDS_PREFAB, RDS_NODE)) || !(line = kzu(sk))) { wlog("RDS line: no %s; no line", RDS_PREFAB); return NULL; }
+    set_name(line, RDS_NODE);
+    if (add_at(parent, at, line)) { wlog("RDS line: adding it failed; no line"); return NULL; }
+    get_srt(ps, tr, s, r, t);    /* the PS line's place ... */
+    get_srt(line, tr, ls, lr, lt); /* ... with the prefab's own scale and rotation */
+    t[1] -= RDS_DY;
+    set_srt(line, tr, ls, lr, t);
+    set_float(line, lw, RDS_WIDTH);
+    if (get_int && set_int && ha) set_int(line, ha, get_int(ps, ha));
+    rds_failed = 0;
+    wlog("RDS line made under the PS line (from %s)", rds_path);
+    return line;
+}
+
+/* What the line shows now (rds_line_text), on the UI thread: from apply_header and on WCP_RDS. */
+static void rds_apply(void) {
+    int (*set_str)(void *, void *, const char *) = sym("kzuObjectNodeSetStringProperty");
+    void *text_type = ptype_global("KZU_PROPERTY_TYPE_TEXT_BLOCK__TEXT"), *line;
+    struct rds_record r;
+    char text[RDS_LINE_MAX] = "";
+    if (!enabled || !rds_on || !dlg || !node_ps || !set_str || !text_type) return;
+    if (st_band == BAND_FM && st_ps[0] && rds_read(rds_path, &r)) rds_line_text(1, st_ps, &r, text, sizeof text);
+    if (!(line = rds_line_node(text[0] != 0))) return;
+    if (line == rds_node_last && !strcmp(text, rds_shown)) return;
+    if (set_str(line, text_type, text)) { wlog("RDS line: setting its text failed"); return; }
+    rds_node_last = line;
+    snprintf(rds_shown, sizeof rds_shown, "%s", text);
+    if (text[0] && !rds_said) { rds_said = 1; wlog("RDS line: first text shown"); }
+}
+
+/* WCP_RDS_LINE as the shell scripts read it: wcp.conf, then each .conf file in wcp.d in name order, then the radio's own copy
+ * (docs/switches-and-logs.md); WCP_RDS_LINE in the environment (tests) first. On unless it is set to something
+ * other than 1, as the scripts' ${WCP_RDS_LINE:-1} = 1. */
+static void rds_settings(void) {
+    const char *files[34], *e;
+    char v[16] = "";
+    glob_t g;
+    size_t i;
+    int n = 0;
+    files[n++] = "/svp/wcp/wcp.conf";
+    memset(&g, 0, sizeof g);
+    if (!glob("/svp/wcp/wcp.d/*.conf", 0, NULL, &g))
+        for (i = 0; i < g.gl_pathc && n < 33; i++) files[n++] = g.gl_pathv[i];
+    files[n++] = CACHE_DIR "/wcp.conf";
+    if ((e = getenv("WCP_RDS_LINE"))) snprintf(v, sizeof v, "%s", e);
+    else rds_conf_value(files, n, "WCP_RDS_LINE", v, sizeof v);
+    globfree(&g);
+    rds_on = !v[0] || !strcmp(v, "1");
+    if ((e = getenv("WCP_RDS_FILE")) && *e) snprintf(rds_path, sizeof rds_path, "%s", e);
+    if (rds_on) wlog("RDS line: on, from %s", rds_path);
+    else wlog("RDS line: off (WCP_RDS_LINE=%s)", v);
+}
+
 /* ---- the dialog, events and start-up ---- */
 
 /* ISkObjectNode* SVPBaseDlg::LoadRelativeNode(const char*): CRadioMainDlg::Init loads its nodes with it (0x20198);
@@ -748,6 +859,7 @@ void *_ZN10SVPBaseDlg16LoadRelativeNodeEPKc(void *self, const char *path) {
         nlpool = 0; /* the old dialog's logo nodes are left to it */
         ctl_band = ctl_unit = ctl_ps = node_band = node_unit = node_ps = NULL;
         hl_saved = 0; hl_now = -1; hl_align_due = 0;
+        rds_failed = rds_said = 0; rds_node_last = NULL; rds_shown[0] = 0; /* the old dialog's line goes with it */
         wlog("main dialog %p: preset strip %p", self, r);
     } else if (self == dlg && !strcmp(path, "Allobject/Text_Band")) node_band = r;
     else if (self == dlg && !strcmp(path, "Allobject/Text_Unit")) node_unit = r;
@@ -766,8 +878,9 @@ void _ZN10SVPBaseDlgD2Ev(void *self) {
     static void (*real)(void *);
     if (!real) real = (void (*)(void *))dlsym(RTLD_NEXT, "_ZN10SVPBaseDlgD2Ev");
     if (enabled && self && self == dlg) {
-        dlg = list_node = ctl_band = ctl_unit = ctl_ps = NULL;
+        dlg = list_node = ctl_band = ctl_unit = ctl_ps = node_ps = NULL;
         memset(tiles, 0, sizeof tiles);
+        rds_node_last = NULL; rds_shown[0] = 0;
         wlog("main dialog closed");
     }
     real(self);
@@ -822,6 +935,7 @@ long _ZN15SVPAppFw_GUI_UI11OnProcEventEiPPv(void *self, int id, void **args) {
     if (first) { first = 0; ui_running(); ui_seen = 1; wlog("UI events seen"); }
     if (id == WCP_BEAT) { beat_sent = 0; return 0; }
     if (id == WCP_LOGOS) { scan_pending = 0; scan_tiles(); return 0; }
+    if (id == WCP_RDS) { rds_apply(); return 0; }
     if (id == WCP_RELOAD) {
         apply_header();
         /* The tiles again, by the radio's own preset update for the current band (CRadioMainDlg::OnEvent 9 does the
@@ -845,6 +959,24 @@ static void post(unsigned id) {
     void *(*get_ws)(void) = sym("_ZN9ISVPAppFw5GetWSEv");
     void *ws = get_ws ? get_ws() : NULL;
     if (ws) ((void (*)(void *, unsigned, int, void **, int *, unsigned))VF(ws, 0x10))(ws, id, 0, NULL, NULL, 0);
+}
+
+/* The RDS file changing (it is renamed over at every change, or removed): looked at twice a second, its text redrawn
+ * on the UI thread. Nothing is posted in standby or without the main dialog; a change then is posted afterwards. */
+static void *rds_watch(void *arg) {
+    char id[96], last[96] = "";
+    struct stat st;
+    (void)arg;
+    for (;;) {
+        usleep(500 * 1000);
+        if (stat(rds_path, &st)) snprintf(id, sizeof id, "none");
+        else snprintf(id, sizeof id, "%lu %ld.%09ld %ld", (unsigned long)st.st_ino, (long)st.st_mtim.tv_sec,
+                      (long)st.st_mtim.tv_nsec, (long)st.st_size);
+        if (!strcmp(id, last) || !dlg || standby()) continue;
+        snprintf(last, sizeof last, "%s", id);
+        post(WCP_RDS);
+    }
+    return NULL;
 }
 
 /* The card coming and going, and the lists changing: checked every 2 seconds. */
@@ -901,5 +1033,7 @@ __attribute__((constructor)) static void init(void) {
     load_learned();
     wlog("loaded in %s; logo at %.2f,%.2f size %.2f", exe, logo_x, logo_y, logo_size);
     if (pthread_create(&t, NULL, watch, NULL) == 0) pthread_detach(t);
+    rds_settings();
+    if (rds_on && pthread_create(&t, NULL, rds_watch, NULL) == 0) pthread_detach(t);
 }
 

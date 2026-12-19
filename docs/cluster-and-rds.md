@@ -54,8 +54,8 @@ the RNS 315) are covered.
 - **RDS** (`rds.rs`). The MCU forwards the tuner's raw bits: 32 data bits a read, about 1,200 bits a second.
   - `wcp-car` decodes the blocks, groups, PS, RadioText and RadioText+, PTY, AF and the clock time.
   - The current station goes to `/tmp/run/wcp/rds`, which `libwcp-radio` reads for the radio app's line.
-  - The format: `AARDS1`, then `seq`, `pi`, `pty`, `ps`, `rt`, `artist` and `title` lines. The file is replaced
-    whole and removed when the station has no RDS.
+  - The format: an `AARDS1` line, then `seq=`, `pi=` (hex), `pty=`, `ps=`, `rt=`, `artist=` and `title=` lines. The
+    file is replaced whole and removed when the station has no RDS.
 - **The car's data** (`carframes.rs`, `carfile.rs`). The MCU forwards 0x621, 0x35B, 0x60E, 0x527, 0x629, 0x62B,
   0x62D and 0x555 when one changes, and at least every second.
   - `/tmp/run/wcp/car` holds the latest line of each kind: `fuel <percent> <range km> <low 0|1>`,
