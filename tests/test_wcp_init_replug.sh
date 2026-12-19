@@ -313,8 +313,22 @@ i=0; while [ "$(nruns)" -lt 2 ] && [ "$i" -lt 15 ]; do sleep 1; i=$((i + 1)); do
 [ "$(nruns)" = 2 ] && grep -q 'wcp-car exited (1) with status 3' "$D/wcp.log" && ok "car: started again after an exit, noted" ||
     bad "car: $(nruns) runs after an exit"
 kill "$(cat "$R/car.pid")" 2>/dev/null; for p in $(pidof wcp-car); do kill "$p" 2>/dev/null; done; rm -f "$R/car.pid" "$F/car.runs"
-: > "$D/wcp-off"; sh "$W/wcp-init" car </dev/null >/dev/null 2>&1; sleep 1; rm -f "$D/wcp-off"
+: > "$D/wcp-off"; sh "$W/wcp-init" car </dev/null >/dev/null 2>&1; sleep 1
 [ "$(nruns)" = 0 ] && ok "car: none with wcp-off" || bad "car: wcp-car ran with wcp-off"
+# The card watcher starts the loop within a minute when none runs (wcp-off gone while the radio runs), and only one.
+rm -f "$D/wcp-off"
+i=0; while [ "$(nruns)" -lt 1 ] && [ "$i" -lt 70 ]; do sleep 1; i=$((i + 1)); done
+sleep 2
+[ "$(nruns)" = 1 ] && alive "$R/car.pid" && ok "car: the card watcher started the loop again ($i s)" ||
+    bad "car: $(nruns) runs from the card watcher in $i s"
+# Raising a priority again needs CAP_SYS_NICE, which root has on the radio but a plain container does not.
+if sh -c 'renice 19 -p $$ && renice 0 -p $$' >/dev/null 2>&1; then
+    nice=$(cut -d' ' -f19 "/proc/$(cat "$R/car.pid")/stat" 2>/dev/null)
+    [ "$nice" = 0 ] && ok "car: the loop runs at normal priority, not the watcher's" || bad "car: the loop's nice is $nice, not 0"
+else
+    echo "skip car: the loop's priority (this container cannot raise a priority: no CAP_SYS_NICE)"
+fi
+kill "$(cat "$R/car.pid")" 2>/dev/null; for p in $(pidof wcp-car); do kill "$p" 2>/dev/null; done
 
 kill "$(cat "$R/cards.pid")" 2>/dev/null
 for p in $(pidof wcpd) $(pidof sleep); do kill "$p" 2>/dev/null; done

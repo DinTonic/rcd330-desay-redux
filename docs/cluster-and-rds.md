@@ -64,8 +64,9 @@ the RNS 315) are covered.
 
 ## Running
 
-`wcp-init` starts `wcp-car` once per boot, from the card watcher, and again after each exit. It stops trying after
-`WCP_MAX_DAEMON_RESTARTS` quick exits in a row. It does not start with `wcp-off` or `WCP_CAR=0`.
+`wcp-init`'s card watcher starts `wcp-car` and checks every minute that it runs. `wcp-car` is started again after
+each exit, at normal priority. After `WCP_MAX_DAEMON_RESTARTS` quick exits in a row it stays off until the next boot.
+It does not start with `wcp-off` or `WCP_CAR=0`.
 
 `wcp-car` takes every `WCP_` setting from the environment:
 

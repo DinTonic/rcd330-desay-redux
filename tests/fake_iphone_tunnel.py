@@ -5,7 +5,9 @@ Stands in for three parties around a real wcpd:
 - libwcp-carplay's control socket: answers the Apple chip's requests and says the AirPlay server wants iAP over
   Wi-Fi ("event iap 1"), then that it is over ("event iap 0");
 - the iPhone, on the two FIFOs the stock AirPlay server would use;
-- the car's cluster program, on /tmp/run/aa/cpnav.sock (docs/how-it-works.md, "The car's cluster").
+- the car's cluster program, on CLUSTER_SOCK under SYSROOT (default /tmp/run/wcp/cluster.sock, wcp-car's; the
+  add-on's is /tmp/run/aa/cpnav.sock; docs/how-it-works.md, "The car's cluster"). CLUSTER_SOCK empty: none here, for
+  a run where wcp-car itself listens; the test then reads car.log.
 
 usage: fake_iphone_tunnel.py SYSROOT LOG WCPD_COMMAND...  (the command runs wcpd once the fake socket is up; its
 output goes to LOG)
@@ -15,7 +17,8 @@ import os, select, socket, struct, subprocess, sys, threading, time
 S = sys.argv[1]
 CTL = S + "/tmp/run/wcp/carplay.sock"
 TO_IAP, FROM_IAP = S + "/storage/data/pipe_wifiToiap", S + "/storage/data/pipe_iapTowifi"
-CLUSTER = S + "/tmp/run/aa/cpnav.sock"
+CLUSTER_SOCK = os.environ.get("CLUSTER_SOCK", "/tmp/run/wcp/cluster.sock")
+CLUSTER = S + CLUSTER_SOCK if CLUSTER_SOCK else None
 LINK = 64
 
 def cks(b): return (-sum(b)) & 0xff
@@ -89,13 +92,15 @@ class Control:
     def event(self, on):
         self.c.sendall(b"event iap %d\n" % on)
 
-cluster = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-os.makedirs(os.path.dirname(CLUSTER), exist_ok=True)
-if os.path.exists(CLUSTER): os.unlink(CLUSTER)
-cluster.bind(CLUSTER); cluster.settimeout(20)
+cluster = None
+if CLUSTER:
+    cluster = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    os.makedirs(os.path.dirname(CLUSTER), exist_ok=True)
+    if os.path.exists(CLUSTER): os.unlink(CLUSTER)
+    cluster.bind(CLUSTER); cluster.settimeout(20)
 def datagram():
     try: return cluster.recv(4096)
-    except socket.timeout: fail("no datagram on cpnav.sock")
+    except socket.timeout: fail("no datagram on %s" % CLUSTER_SOCK)
 
 ctl = Control()
 threading.Thread(target=ctl.serve, daemon=True).start()
@@ -123,20 +128,25 @@ p.send(0x1D02)
 if p.expect(0x5200) != bytes.fromhex("00060000002c00040001000400020004000300040004"): fail("0x5200 body")
 if p.expect(0x5000) != bytes.fromhex("0014" "0000" "00040000" "00040001" "00040006" "0004000c" "000c" "0001" "00040000" "00040007"):
     fail("0x5000 body")
-for kind in (2, 4, 6):
-    d = datagram()
-    if d != bytes([kind, LINK]): fail("datagram %s, expected kind %d" % (d.hex(), kind))
-ok("cluster told: identified (2), route guidance asked (4), now playing asked (6)")
+if cluster:
+    for kind in (2, 4, 6):
+        d = datagram()
+        if d != bytes([kind, LINK]): fail("datagram %s, expected kind %d" % (d.hex(), kind))
+    ok("cluster told: identified (2), route guidance asked (4), now playing asked (6)")
 rg = tlv(1, b"\x01") + tlv(7, struct.pack(">I", 12300))              # RouteGuidanceUpdate: state 1, 12300 m
 np = tlv(0, tlv(1, b"Song\0"))                                       # NowPlayingUpdate: title "Song"
 for msg, body in ((0x5201, rg), (0x5001, np)):
     p.send(msg, body)
+    if not cluster: time.sleep(0.5); continue
     d = datagram()
     if d != bytes([1, LINK]) + struct.pack(">HH", 6 + len(body), msg) + body: fail("datagram for 0x%04X: %s" % (msg, d.hex()))
     ok("0x%04X passed to the cluster unchanged" % msg)
 ctl.event(0)
-if datagram() != bytes([3, LINK]): fail("no link down after the session")
-ok("link down after the session")
+if cluster:
+    if datagram() != bytes([3, LINK]): fail("no link down after the session")
+    ok("link down after the session")
+else:
+    time.sleep(1)
 ctl.c.shutdown(socket.SHUT_RDWR)  # close() alone leaves the serving thread's reader holding it open
 wcpd.wait(timeout=20)
 ok("wcpd exits with the control socket gone, as with carplayservice")
