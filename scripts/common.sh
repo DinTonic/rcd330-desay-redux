@@ -25,7 +25,7 @@ in_tools()  { docker run --rm -e WCP_VERSION -e WCP_RADIO_BIN -v "$ROOT":/p:ro -
 in_kernel() { docker run --rm --platform linux/amd64 -e VP_SPEED_LOCK -v "$ROOT":/p:ro -v "$WORK_VOLUME":/w rcd330-wcp-kernel "$@"; }
 # The radio MCU tools (tools/radio-bin): Python with Unicorn and Capstone, and clang. Native platform.
 in_mcu()    { docker run --rm -v "$ROOT":/p:ro -v "$ROOT/out":/out -v "$(dirname "$FIRMWARE")":/fw:ro rcd330-mcu "$@"; }
-# With WCP_RADIO_BIN=1: out/radio.bin from the firmware's own radio.bin, after every gate (scripts/build_radio_bin.sh).
+# With WCP_RADIO_BIN=1: out/mcu/radio.bin from the firmware's own radio.bin, after every gate (build_radio_bin.sh).
 build_radio_bin() {
     [ "$WCP_RADIO_BIN" = 1 ] || return 0
     docker build -q -t rcd330-mcu -f "$ROOT/docker/mcu.Dockerfile" "$ROOT/docker" >/dev/null

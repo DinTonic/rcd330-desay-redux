@@ -2,14 +2,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Builds the radio MCU firmware with the CAN bridge (docs/radio-mcu.md) from the stock radio.bin in the user's SW0317
 # update, and runs every gate on it. Runs in the rcd330-mcu image (docker/mcu.Dockerfile); ./build.sh and
-# scripts/quick-build.sh call it only with WCP_RADIO_BIN=1. It writes /out/radio-bin.log, and /out/radio.bin only once
-# every gate has passed; scripts/package.py then puts that file into the update.
+# scripts/quick-build.sh call it only with WCP_RADIO_BIN=1. It writes /out/mcu/radio-bin.log, and /out/mcu/radio.bin
+# only once every gate has passed; scripts/package.py then puts that file into the update. out/mcu is kept apart from
+# the update image in out/, so that nobody copies the MCU image to a card on its own.
 # usage: build_radio_bin.sh /fw/6RD_035_187B_TR7247_SW0317_20200303.bin
 set -euo pipefail
 fw=$1
 T=/p/tools/radio-bin
-rm -f /out/radio.bin
-exec > >(tee /out/radio-bin.log) 2>&1
+mkdir -p /out/mcu
+rm -f /out/mcu/radio.bin
+exec > >(tee /out/mcu/radio-bin.log) 2>&1
 w=$(mktemp -d)
 trap 'rm -rf "$w"' EXIT
 step() { echo; echo "== $*"; }
@@ -49,7 +51,7 @@ python3 -I $T/patch_lint.py "$w/radio.bin" --against "$w/stock.bin" --platform p
 step "gate 4: boot_emu.py (the real bootloader starts the app)"
 python3 -I $T/boot_emu.py "$w/radio.bin"
 
-cp "$w/radio.bin" /out/radio.bin.new
-mv /out/radio.bin.new /out/radio.bin
+cp "$w/radio.bin" /out/mcu/radio.bin.new
+mv /out/mcu/radio.bin.new /out/mcu/radio.bin
 step "radio.bin: every gate passed"
-echo "out/radio.bin, md5 $(md5sum /out/radio.bin | cut -d' ' -f1), $(stat -c %s /out/radio.bin) bytes"
+echo "out/mcu/radio.bin, md5 $(md5sum /out/mcu/radio.bin | cut -d' ' -f1), $(stat -c %s /out/mcu/radio.bin) bytes"

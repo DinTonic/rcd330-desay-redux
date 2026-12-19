@@ -18,8 +18,9 @@ Use `./build.sh` after changing `kernel/`, `config/` or the firmware; `quick-bui
 reuse what earlier builds left in the Docker volume `rcd330-wcp-work`, so the kernel is not rebuilt each time.
 
 `WCP_RADIO_BIN=1` in front of either also puts the radio MCU firmware with a CAN bridge into the update, built from
-your firmware's own `radio.bin` and checked by every gate ([radio-mcu.md](radio-mcu.md)). Without it the update
-keeps the stock `radio.bin`.
+your firmware's own `radio.bin` and checked by every gate, and sets `WCP_MCU_BRIDGE=1` in the payload's `wcp.conf`
+([radio-mcu.md](radio-mcu.md)). The MCU image and its log are in `out/mcu/`; never copy them to a card. Without the
+switch the update keeps the stock `radio.bin`, and `wcp.conf` is unchanged.
 
 | Output | Contents |
 |---|---|

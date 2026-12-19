@@ -5,9 +5,10 @@ runs the car's CAN bus, the tuner, the radio's power and the link to the main pr
 `radio.bin`, one of the components of the update image.
 
 By default the update carries the stock `radio.bin`, unchanged. With `WCP_RADIO_BIN=1` the build adds a CAN
-bridge to it, made from your own stock SW0317 `radio.bin`. The bridge does nothing until software on the main
-processor sends it a command. This page says what it adds, what can go wrong when the MCU firmware changes, and
-how it is checked.
+bridge to it, made from your own stock SW0317 `radio.bin`, and turns on `wcp-car`, the program on the main processor
+that uses it ([cluster-and-rds.md](cluster-and-rds.md)). The bridge itself does nothing until software on the main
+processor sends it a command. This page says what it adds, what can go wrong when the MCU firmware changes, and how
+it is checked.
 
 ## What the patch adds
 
@@ -102,7 +103,7 @@ update can get through, but only if the window is long enough.
 ## The gates
 
 `scripts/build_radio_bin.sh` builds the image in the `rcd330-mcu` Docker image (`docker/mcu.Dockerfile`) and stops
-at the first gate that fails. Its log is `out/radio-bin.log`.
+at the first gate that fails. Its log is `out/mcu/radio-bin.log`.
 
 1. **The input.** The update must be the pinned SW0317 image, and its `radio.bin` the stock SW0317 one (md5
    `2167757e445f9fde6d02f9b841ccb96f`). The bridge's addresses and hooks are described for that image only.
@@ -123,8 +124,8 @@ at the first gate that fails. Its log is `out/radio-bin.log`.
    (the bridge's own transmit buffer), and the 0xFF padding before the guard, which does not decode as code.
 6. **`boot_emu.py`.** The real bootloader starts the app.
 
-`scripts/package.py` then takes `out/radio.bin` only if its md5 is the lock, and `tests/test_package.py` checks the
-update: only `svp.bin` and `radio.bin` differ from stock, and `radio.bin` is the lock image.
+`scripts/package.py` then takes `out/mcu/radio.bin` only if its md5 is the lock, and `tests/test_package.py` checks
+the update: only `svp.bin` and `radio.bin` differ from stock, and `radio.bin` is the lock image.
 
 ## Building it
 
@@ -134,19 +135,23 @@ WCP_RADIO_BIN=1 ./build.sh                  # or WCP_RADIO_BIN=1 scripts/quick-b
 
 | Output | Contents |
 |---|---|
-| `out/radio.bin` | The MCU image, already inside the update image. Do not copy it to a card on its own |
-| `out/radio-bin.log` | Every gate's output |
+| `out/mcu/radio.bin` | The MCU image, already inside the update image. Do not copy it to a card on its own |
+| `out/mcu/radio-bin.log` | Every gate's output |
 | `out/MANIFEST.md` | Lists `radio.bin` as changed, with its md5 |
 
+The payload's `wcp.conf` then has `WCP_MCU_BRIDGE=1`, so `wcp-car` starts and talks to the bridge
+([cluster-and-rds.md](cluster-and-rds.md)). `package.py` changes only that value; `tests/test_package.py` checks
+that every other line is the source's. A `WCP_MCU_BRIDGE` line in `/storage/data/wcp/wcp.conf` still wins over it.
+
 It adds about half a minute to the build, and a minute more the first time, to make the `rcd330-mcu` Docker image.
-Unset or `0`, the build leaves `radio.bin` stock, and an `out/radio.bin` left over from an earlier build is not
-used.
+Unset or `0`, the build leaves `radio.bin` stock and `wcp.conf` as it is in `src/boot`, and an `out/mcu/radio.bin`
+left over from an earlier build is not used.
 
 ## Going back to stock
 
 Build without `WCP_RADIO_BIN` and flash that update, or flash the stock SW0317 image from the recovery card
 ([install.md](install.md)). Both carry the stock `radio.bin`, and the radio writes it into the MCU during the
-update.
+update. The first also leaves `WCP_MCU_BRIDGE` at its default in `wcp.conf`.
 
 ## Building from source
 
