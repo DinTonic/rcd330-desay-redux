@@ -76,9 +76,22 @@ for d, _, names in os.walk(wcp):
         files.append("./" + os.path.relpath(p, payload))
         args += ["--add", files[-1] + "=" + p]
 subprocess.run(args, check=True, stdout=subprocess.DEVNULL)
+# The radio MCU firmware with the CAN bridge (docs/radio-mcu.md): only with WCP_RADIO_BIN=1, and only the image that
+# scripts/build_radio_bin.sh wrote after its gates (the LOCK md5). Otherwise the update keeps the stock radio.bin.
+radio, radio_md5, parts = out + "/radio.bin", None, ["svp.bin=" + stage + "/svp.new.bin"]
+if os.environ.get("WCP_RADIO_BIN", "0") == "1":
+    sys.path.insert(0, ROOT + "/tools/radio-bin")
+    import ext_build
+    radio_md5 = ext_build.LOCK[(ext_build.PQ0317, "bridge", ext_build.DEFAULT_AUDIO_SOURCE, True)]
+    if not os.path.isfile(radio) or hashlib.md5(open(radio, "rb").read()).hexdigest() != radio_md5:
+        sys.exit("WCP_RADIO_BIN=1, but out/radio.bin is missing or not the gated image (md5 %s): "
+                 "see scripts/build_radio_bin.sh" % radio_md5)
+    parts.append("radio.bin=" + radio)
+    print("package: radio.bin with the CAN bridge, md5", radio_md5)
+elif os.path.exists(radio):
+    print("package: out/radio.bin is left out (WCP_RADIO_BIN is not 1): the update keeps the stock radio.bin")
 image = out + "/" + os.path.basename(fw)
-subprocess.run(["python3", "-I", ROOT + "/tools/desay_repack.py", fw, image, "svp.bin=" + stage + "/svp.new.bin"],
-               check=True, stdout=subprocess.DEVNULL)
+subprocess.run(["python3", "-I", ROOT + "/tools/desay_repack.py", fw, image] + parts, check=True, stdout=subprocess.DEVNULL)
 
 def sha(p):
     h = hashlib.sha256()
@@ -105,7 +118,8 @@ lines = ["# Build manifest", "",
     "Installing it through the stock updater would also rewrite the boot components it contains and format",
     "`/svp` and `/storage`. There is no proven recovery path without serial access.", "",
     "- Base image SHA-256: `%s`" % sha(fw), "- Candidate SHA-256: `%s`" % sha(image),
-    "- Component changed: `svp.bin` only", "- Uncompressed `/svp` growth: %d bytes" % (added + os.path.getsize(payload + "/bin/carplayservice") - os.path.getsize(wcp + "/stock/carplayservice")),
+    "- Component changed: `svp.bin` only" if not radio_md5 else "- Components changed: `svp.bin`, and `radio.bin`: the "
+    "radio MCU firmware with the CAN bridge (docs/radio-mcu.md), md5 `%s`" % radio_md5, "- Uncompressed `/svp` growth: %d bytes" % (added + os.path.getsize(payload + "/bin/carplayservice") - os.path.getsize(wcp + "/stock/carplayservice")),
     "- `/svp` file data: %d bytes; partition 2 in the stock `mbr.bin`: %d bytes" % (svp_used, svp_partition), "",
     "## Changed members", "", "| Member | SHA-256 |", "|---|---|",
     "| `./bin/carplayservice` (replaced) | `%s` |" % sha(payload + "/bin/carplayservice")]

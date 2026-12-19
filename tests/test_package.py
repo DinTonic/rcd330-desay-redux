@@ -22,7 +22,17 @@ def parts(d):
 stock = open(stock_path, "rb").read(); new = open(image_path, "rb").read()
 a, b = parts(stock), parts(new)
 check("same components", list(a) == list(b), list(b))
-check("only svp.bin differs", [k for k in a if a[k] != b[k]] == ["svp.bin"])
+# The radio MCU firmware (docs/radio-mcu.md): stock, unless the build was asked for the CAN bridge (WCP_RADIO_BIN=1).
+radio_on = os.environ.get("WCP_RADIO_BIN", "0") == "1"
+diff = sorted(k for k in a if a[k] != b[k])
+check("only svp.bin and radio.bin differ" if radio_on else "only svp.bin differs (radio.bin is stock)",
+      diff == (["radio.bin", "svp.bin"] if radio_on else ["svp.bin"]), diff)
+if radio_on:
+    sys.path.insert(0, "/p/tools/radio-bin")
+    import ext_build
+    want = ext_build.LOCK.get((hashlib.md5(a["radio.bin"]).hexdigest(), "bridge", ext_build.DEFAULT_AUDIO_SOURCE, True))
+    check("radio.bin is the gated CAN bridge image (md5 %s)" % want, hashlib.md5(b["radio.bin"]).hexdigest() == want,
+          hashlib.md5(b["radio.bin"]).hexdigest())
 md5 = open(image_path + ".md5").read().split()[0]
 check("md5 file matches", md5 == hashlib.md5(new).hexdigest())
 
