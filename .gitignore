@@ -14,6 +14,8 @@ radio.symvers
 # Build outputs
 target/
 *.o
+# ...except the radio MCU bridge's objects, linked by tools/radio-bin/ext_build.py (docs/radio-mcu.md)
+!/src/mcu-bridge/prebuilt/*.o
 __pycache__/
 .DS_Store
 # Local-only additions (own git repo; never part of this repository)
