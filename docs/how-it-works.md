@@ -209,16 +209,17 @@ The phone keeps its own pairing; forget **RCD330 AIR** in its Bluetooth settings
 
 ## The car's cluster
 
-On a radio that also has the desay-aa Android Auto add-on, the instrument cluster can show CarPlay's turn-by-turn
-arrows and the playing track. The add-on draws them; `wcpd` only asks the iPhone for them and passes them on
-(`src/wcp/src/cluster.rs`):
+With the patched radio.bin, the instrument cluster can show CarPlay's turn-by-turn arrows and the playing track.
+`wcp-car` sends them to the cluster ([cluster-and-rds.md](cluster-and-rds.md)), or the desay-aa Android Auto add-on
+does on its own image. `wcpd` only asks the iPhone for them and passes them on (`src/wcp/src/cluster.rs`):
 
 - **Asking.** In the iAP2 session inside AirPlay (not the Bluetooth one), the identification adds the
   RouteGuidanceDisplayComponent (parameter 30) and the route guidance and now-playing messages. Once identified
   and authenticated, `wcpd` sends StartRouteGuidanceUpdates (0x5200) and StartNowPlayingUpdates (0x5000).
 - **Passing on.** The iPhone's 0x5201, 0x5202, 0x5204 and 0x5001 go unchanged, as datagrams, to
-  `/tmp/run/aa/cpnav.sock`, in the format the add-on's wired path uses (link number 64).
-- **Only when wanted.** Nothing is declared while nobody listens on that socket, so without the add-on the
+  `/tmp/run/wcp/cluster.sock` (`wcp-car`), or to `/tmp/run/aa/cpnav.sock` (the add-on) when only that one listens.
+  They use the format of the wired path, which sends the same from `ipodservice` (link number 64).
+- **Only when wanted.** Nothing is declared while nobody listens on either socket, so without them the
   identification is the same as before. `WCP_CLUSTER=0` turns it off; `WCP_CLUSTER_NOWPLAYING=0` keeps now
   playing out.
 - **A rejection.** If the iPhone rejects an identification that declared them, it goes out again at once without

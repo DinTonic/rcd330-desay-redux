@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs in the tools image. Builds the static ARM programs and runs the wcpd unit tests on ARM.
+# Runs in the tools image. Builds the static ARM programs and runs the wcpd and wcp-car unit tests on ARM.
 set -euo pipefail
 U=/w/userspace; S=/w/stage
 mkdir -p $U $S/bin $S/firmware
@@ -13,6 +13,14 @@ T=armv7-alpine-linux-musleabihf
 cargo test --release --target $T $L 2>&1 | tail -25
 cargo build --release --target $T $L 2>&1 | tail -3
 cp /w/cargo-target/$T/release/wcpd $S/bin/wcpd
+# wcp-car (docs/cluster-and-rds.md): the car side (MCU bridge, cluster, RDS, car data), with its two path crates.
+rm -rf $U/wcp-car $U/rcf-lite $U/iap2-csm
+cp -a /p/src/wcp-car /p/src/rcf-lite /p/src/iap2-csm $U/
+cd $U/wcp-car
+[ -f Cargo.lock ] && L=--locked || L=
+cargo test --release --target $T $L 2>&1 | tail -5
+cargo build --release --target $T $L 2>&1 | tail -3
+cp /w/cargo-target/$T/release/wcp-car $S/bin/wcp-car
 gcc -static -Os -Wall -Wextra -s -o $S/bin/rtk-btfw /p/src/rtk-btfw/rtk_btfw.c
 gcc -static -Os -Wall -Wextra -s -o $S/bin/wcp-eject /p/src/wcp-eject/wcp_eject.c
 rm -rf $U/hostapd; mkdir -p $U/hostapd; tar -xzf /w/dl/hostapd.tar.gz -C $U/hostapd --strip-components=1

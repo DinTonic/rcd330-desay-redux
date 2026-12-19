@@ -295,6 +295,27 @@ i=0; while [ -e "$D/card.conf" ] && [ "$i" -lt 8 ]; do sleep 1; i=$((i + 1)); do
 [ ! -e "$D/card.conf" ] && ok "cards: a card's wcp.conf without them clears them" || bad "cards: card.conf stays"
 rm -rf /media/sdcard0 /media/sdcard1
 
+# wcp-car: one loop per boot (wcp-init car, as the card watcher starts it), every WCP_ setting in its environment
+# (the local copy's too), again after an exit, and none with wcp-off.
+stub wcp-car 'echo $$ >> /tmp/fake/car.runs; env | grep "^WCP_" > /tmp/fake/car.env
+while [ ! -e /tmp/fake/car-exit ]; do sleep 1; done; rm -f /tmp/fake/car-exit; exit 3'
+nruns() { lines "$F/car.runs"; }
+sh "$W/wcp-init" car </dev/null >/dev/null 2>&1 &
+i=0; while [ "$(nruns)" -lt 1 ] && [ "$i" -lt 10 ]; do sleep 1; i=$((i + 1)); done
+[ "$(nruns)" = 1 ] && ok "car: wcp-car started" || bad "car: wcp-car started $(nruns) times"
+grep -qx 'WCP_AA_PORT=2222' "$F/car.env" && grep -qx 'WCP_CAR=1' "$F/car.env" && grep -q '^WCP_NAME=' "$F/car.env" &&
+    ok "car: the WCP_ settings in its environment, the local copy's included" || { bad "car: its environment"; cat "$F/car.env"; }
+sh "$W/wcp-init" car </dev/null >/dev/null 2>&1; sleep 2
+[ "$(nruns)" = 1 ] && [ "$(pidof wcp-car | wc -w)" -le 1 ] && ok "car: a second start while the loop lives starts nothing" ||
+    bad "car: a second start made $(nruns) runs"
+: > "$F/car-exit"
+i=0; while [ "$(nruns)" -lt 2 ] && [ "$i" -lt 15 ]; do sleep 1; i=$((i + 1)); done
+[ "$(nruns)" = 2 ] && grep -q 'wcp-car exited (1) with status 3' "$D/wcp.log" && ok "car: started again after an exit, noted" ||
+    bad "car: $(nruns) runs after an exit"
+kill "$(cat "$R/car.pid")" 2>/dev/null; for p in $(pidof wcp-car); do kill "$p" 2>/dev/null; done; rm -f "$R/car.pid" "$F/car.runs"
+: > "$D/wcp-off"; sh "$W/wcp-init" car </dev/null >/dev/null 2>&1; sleep 1; rm -f "$D/wcp-off"
+[ "$(nruns)" = 0 ] && ok "car: none with wcp-off" || bad "car: wcp-car ran with wcp-off"
+
 kill "$(cat "$R/cards.pid")" 2>/dev/null
 for p in $(pidof wcpd) $(pidof sleep); do kill "$p" 2>/dev/null; done
 [ "$fails" = 0 ] && { echo "RESULT PASS"; exit 0; }

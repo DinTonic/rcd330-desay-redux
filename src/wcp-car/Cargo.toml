@@ -1,0 +1,19 @@
+[package]
+name = "wcp-car"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "The car side of the RCD 330: the radio MCU's CAN bridge, the instrument cluster (route guidance, track), RDS, car data"
+
+[dependencies]
+libc = "0.2"
+rcf-lite = { path = "../rcf-lite" }
+iap2-csm = { path = "../iap2-csm" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true
+
+[workspace]

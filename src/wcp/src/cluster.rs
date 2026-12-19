@@ -1,7 +1,8 @@
 //! The car's instrument cluster: CarPlay route guidance and now playing, passed to a program on the radio that
-//! shows them. On an image merged with the Android Auto add-on (desay-aa), that program is its CarLife shim. The
-//! shim already takes the wired path's messages (its libcpnav.so in ipodservice) as datagrams on
-//! `/tmp/run/aa/cpnav.sock`, and these are the same:
+//! shows them: wcp-car on `/tmp/run/wcp/cluster.sock` (docs/cluster-and-rds.md), or, on an image merged with the
+//! Android Auto add-on (desay-aa), its CarLife shim on `/tmp/run/aa/cpnav.sock`, whichever listens. Both take the
+//! wired path's messages too (libwcp-cpnav, or the add-on's libcpnav, in ipodservice) as datagrams, and these are
+//! the same:
 //!
 //! ```text
 //!   [kind u8][link u8][data]
@@ -27,7 +28,9 @@ use carplay_iap2_core::message::Tlv;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 
-pub const SOCK: &str = "/tmp/run/aa/cpnav.sock";
+pub const SOCK: &str = "/tmp/run/wcp/cluster.sock";
+/// The Android Auto add-on's listener, used when wcp-car does not listen.
+pub const ADDON_SOCK: &str = "/tmp/run/aa/cpnav.sock";
 pub const STATE_DIR: &str = "/storage/data/wcp";
 pub const NAV_REJECTED: &str = "cluster-nav.rejected";
 pub const NP_REJECTED: &str = "cluster-np.rejected";
@@ -110,18 +113,24 @@ pub struct Settings {
     pub on: bool,
     pub now_playing: bool,
     pub sock: PathBuf,
+    pub fallback: PathBuf, // tried when nothing listens on `sock`
     pub state: PathBuf,
 }
 
 impl Settings {
     #[cfg(test)]
     pub fn off() -> Self {
-        Settings { on: false, now_playing: false, sock: PathBuf::new(), state: PathBuf::new() }
+        Settings { on: false, now_playing: false, sock: PathBuf::new(), fallback: PathBuf::new(), state: PathBuf::new() }
+    }
+
+    /// The socket a program listens on: `sock`, else `fallback`.
+    pub fn target(&self) -> Option<PathBuf> {
+        [&self.sock, &self.fallback].into_iter().find(|p| !p.as_os_str().is_empty() && listening(p)).cloned()
     }
 
     /// What a session identifying now declares.
     pub fn wanted(&self) -> Features {
-        if !self.on || self.sock.as_os_str().is_empty() || !listening(&self.sock) || self.state.join(NAV_REJECTED).exists() {
+        if !self.on || self.target().is_none() || self.state.join(NAV_REJECTED).exists() {
             return Features::NONE;
         }
         Features { nav: true, np: self.now_playing && !self.state.join(NP_REJECTED).exists() }
@@ -300,7 +309,7 @@ mod tests {
     #[test]
     fn declared_only_while_someone_listens_and_until_rejected() {
         let d = dir("wanted");
-        let s = Settings { on: true, now_playing: true, sock: d.join("cpnav.sock"), state: d.clone() };
+        let s = Settings { on: true, now_playing: true, sock: d.join("cluster.sock"), fallback: d.join("cpnav.sock"), state: d.clone() };
         assert_eq!(s.wanted(), Features::NONE, "no listener");
         let _l = UnixDatagram::bind(&s.sock).unwrap();
         assert_eq!(s.wanted(), Features { nav: true, np: true });
@@ -311,6 +320,18 @@ mod tests {
         assert_eq!(s.wanted(), Features { nav: true, np: false }, "now playing takes the blame first");
         s.reject(Features { nav: true, np: false }, "test");
         assert_eq!(s.wanted(), Features::NONE);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn wcp_car_first_then_the_add_on() {
+        let d = dir("target");
+        let s = Settings { on: true, now_playing: true, sock: d.join("cluster.sock"), fallback: d.join("cpnav.sock"), state: d.clone() };
+        assert_eq!(s.target(), None);
+        let _addon = UnixDatagram::bind(&s.fallback).unwrap();
+        assert_eq!(s.target(), Some(s.fallback.clone()), "only the add-on listens");
+        let _car = UnixDatagram::bind(&s.sock).unwrap();
+        assert_eq!(s.target(), Some(s.sock.clone()), "wcp-car first");
         let _ = std::fs::remove_dir_all(&d);
     }
 

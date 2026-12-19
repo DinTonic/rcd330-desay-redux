@@ -25,7 +25,7 @@ MEDIA="/media/sdcard0 /media/sdcard0/p1 /media/sdcard1 /media/hub_sdcard0 /media
 # Logs on /storage. Each file is capped: the first WCP_LOG_CAP_KB of a start is kept as .first, the
 # latest as .prev plus the live file. At the next start the three are merged into .1 (first part plus the
 # end), and wcp.log also keeps .2. Worst case for everything together is about 3 MB with the default cap.
-LOGS="wcp.log carplay.log hostapd.log carplayservice.log ssh.log appconnect.log radio.log info.log vp-player.log mirror.log"
+LOGS="wcp.log carplay.log hostapd.log carplayservice.log ssh.log appconnect.log radio.log info.log vp-player.log mirror.log car.log"
 # Optional hooks in $W/hooks (a local build's additions; none in the standard image) may name more logs.
 [ -f "$W/hooks/logs" ] && LOGS="$LOGS $(cat "$W/hooks/logs")"
 CAP=$((${WCP_LOG_CAP_KB:-128} * 1024))
@@ -416,6 +416,31 @@ card_in() { # MOUNTPOINT
     return 0
 }
 
+# wcp-car (docs/cluster-and-rds.md): the car side, for the whole boot: the radio MCU's CAN bridge on a radio with the
+# patched radio.bin (docs/radio-mcu.md), the cluster's route guidance and track, RDS for the radio app's RadioText line,
+# the car's data. Again after each exit, as wcpd is: at most WCP_MAX_DAEMON_RESTARTS exits in a row, where a run of at
+# least WCP_DAEMON_STABLE_SECS starts the count again. One loop per boot, started by the card watcher; none with wcp-off
+# or WCP_CAR=0 (an add-on that does all of this itself, as the Android Auto one, sets that). Its log is car.log.
+run_car() {
+    [ "${WCP_CAR:-1}" = 1 ] && [ -x "$W/bin/wcp-car" ] && [ ! -e "$D/wcp-off" ] || return 0
+    [ -f "$R/car.pid" ] && kill -0 "$(cat "$R/car.pid")" 2>/dev/null && return 0
+    echo $$ > "$R/car.pid"
+    # wcp-car reads its settings from the environment: every WCP_ setting as wcp.conf, wcp.d and the local copy left it.
+    for _v in $(set | sed -n 's/^\(WCP_[A-Z0-9_]*\)=.*/\1/p'); do export "$_v"; done
+    _n=0
+    while [ "$_n" -lt "${WCP_MAX_DAEMON_RESTARTS:-5}" ]; do
+        read -r _t _ < /proc/uptime; _t=${_t%.*}
+        "$W/bin/wcp-car" >>"$D/car.log" 2>&1
+        _rc=$?
+        read -r _u _ < /proc/uptime; _u=$(( ${_u%.*} - _t ))
+        [ "$_u" -ge "${WCP_DAEMON_STABLE_SECS:-600}" ] && _n=0
+        _n=$((_n + 1))
+        note "wcp-car exited ($_n) with status $_rc after $_u s"
+        sleep 5
+    done
+    note "wcp-car restart limit reached"
+}
+
 # The card watcher, every 2 seconds for the whole boot (docs/switches-and-logs.md; docs/how-it-works.md, "The helpers
 # and the CPU"): card switches, settings and logs. A helper, so it runs at the lowest priority and starts as few
 # processes as it can: shell built-ins for each turn, a few programs a minute for the logs on /storage.
@@ -431,6 +456,7 @@ watch_cards() {
     # One watcher per boot, even if the service is restarted.
     [ -f "$R/cards.pid" ] && kill -0 "$(cat "$R/cards.pid")" 2>/dev/null && return
     echo $$ > "$R/cards.pid"
+    /bin/sh "$W/wcp-init" car </dev/null >/dev/null 2>&1 & # its own process: run_car's pid file holds its $$
     renice 19 -p $$ >/dev/null 2>&1
     b=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
     if [ "$b" != "$(cat "$D/kmsg.boot" 2>/dev/null)" ]; then
@@ -535,6 +561,7 @@ watch_cards() {
     done
 }
 [ "$1" = cards ] && { watch_cards; exit 0; }
+[ "$1" = car ] && { run_car; exit 0; }
 
 exec >>"$D/wcp.log" 2>&1
 log() { read -r up _ < /proc/uptime; echo "[$up] [wcp-init] $*"; }

@@ -224,6 +224,8 @@ All three are described in [docs/testing.md](docs/testing.md).
 | `src/libwcp-carplay` | Preload that connects `wcpd` to the stock CarPlay service |
 | `src/libwcp-appconnect` | Preload for App-Connect: the phone's name and the Phones button |
 | `src/libwcp-radio` | Preload for the radio app: station names and preset logos |
+| `src/wcp-car` | `wcp-car`: the cluster's route guidance and track, RDS, the car's data, through the patched radio MCU |
+| `src/rcf-lite`, `src/iap2-csm` | `wcp-car`'s RCF client for the radio's services, and its iAP2 message decoder |
 | `src/libwcp-info` | Preload for Settings: the Wireless CarPlay row in System information |
 | `src/rtk-btfw` | Realtek Bluetooth firmware loader |
 | `src/wcp-eject` | Switches driver-free dongles out of their virtual CD mode |
@@ -282,9 +284,19 @@ Downloaded at build time at the versions pinned in `config/pins.env` and `config
 Installed into the Docker build images from their package managers (`docker/*.Dockerfile`): Alpine 3.20 packages,
 including `libnl3` (LGPL-2.1) and musl (MIT), which are linked statically into `hostapd`. These are not pinned
 by hash. Rust crates come from crates.io (`libc`, MIT or Apache-2.0), with versions and checksums fixed by
-`src/wcp/Cargo.lock`.
+`src/wcp/Cargo.lock` and `src/wcp-car/Cargo.lock`.
 
-Stored here: `tools/svp_inject.py` is copied from
+Stored here, from [`dniHze/desay-rcd330-android-auto`](https://github.com/dniHze/desay-rcd330-android-auto)
+(GPL-3.0-or-later; the same licence applies to them):
+
+- `src/rcf-lite`, its RCF client for the radio's services;
+- `wcp-car`'s modules, from its CarLife shim;
+- `src/iap2-csm`, the iAP2 message decoder, which is from
+  [LIVI](https://github.com/f-io/LIVI) by Lasse Heitgres. It is GPL-3.0-or-later with an additional term under
+  section 7(b), in `src/iap2-csm/NOTICE`: any work that contains it must keep the attribution "Based on LIVI by
+  Lasse Heitgres (https://github.com/f-io/LIVI)" in its legal notices and documentation.
+
+Also stored here: `tools/svp_inject.py` is copied from
 [`dniHze/desay-rcd330-android-auto`](https://github.com/dniHze/desay-rcd330-android-auto) (GPL-3.0-or-later), and
 the same licence applies to it. The packaging method follows that project's: change only `svp.bin`, keep the
 stock rollback and version lines, and keep the stock service as a fallback.
@@ -302,4 +314,5 @@ to.
 - [Alonia123/RCD330-Plus-Desay-Emulator](https://github.com/Alonia123/RCD330-Plus-Desay-Emulator), for the radio
   emulator that made testing without a car possible.
 - [lvalen91/carplayd](https://github.com/lvalen91/carplayd), for the iAP2 core.
+- `src/iap2-csm`: Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI).
 - The authors of hostapd, Dropbear, the RTL8821CU driver and the Linux kernel.
