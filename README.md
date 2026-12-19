@@ -298,8 +298,9 @@ Stored here, from [`dniHze/desay-rcd330-android-auto`](https://github.com/dniHze
 
 Also stored here: `tools/svp_inject.py` is copied from
 [`dniHze/desay-rcd330-android-auto`](https://github.com/dniHze/desay-rcd330-android-auto) (GPL-3.0-or-later), and
-the same licence applies to it. The packaging method follows that project's: change only `svp.bin`, keep the
-stock rollback and version lines, and keep the stock service as a fallback.
+the same licence applies to it. The packaging method follows that project's: change only `svp.bin` (and, with
+`WCP_RADIO_BIN=1`, `radio.bin`: [docs/radio-mcu.md](docs/radio-mcu.md)), keep the stock rollback and version lines,
+and keep the stock service as a fallback.
 
 ## License
 
