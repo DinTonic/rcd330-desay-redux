@@ -27,7 +27,7 @@ Wi-Fi. Everything added lives in `/svp/wcp`; no stock program is changed on disk
 | `hostapd`, `udhcpd` | The access point and its DHCP |
 | `libwcp-carplay.so` | In `carplayservice`: Wi-Fi start, the audio formats and microphone packets the iPhone expects, a second session in one drive, standby |
 | `libwcp-appconnect.so` | In App-Connect: the phone's name instead of "Realtek", the Phones button, no USB power cut for the dongle |
-| `libwcp-radio.so` | In the radio app: station names and preset logos |
+| `libwcp-radio.so` | In the radio app: station names and preset logos, and the RDS text line ([radio-stations.md](radio-stations.md)) |
 | `libwcp-info.so` | In Settings: the `Wireless CarPlay:330 Air <version>` row in System information |
 | `dropbear` | SSH |
 | `wcp-init` | Starts everything, watches cards, handles the dongle being plugged or unplugged and the car's standby, copies logs |

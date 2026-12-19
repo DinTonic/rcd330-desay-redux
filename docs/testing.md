@@ -24,7 +24,7 @@ After `./build.sh`:
 |---|---|
 | `emulator/wcp-test.sh` | Installs the payload with fake hardware and a scripted iPhone, checks the switches, fallbacks, a missing dongle and two sessions, then restores stock. Every check must pass |
 | `emulator/wcp-install.sh` | Leaves the payload installed, as a radio without a dongle; `--remove` restores stock |
-| `emulator/radio-test.sh on` | The radio app with station names and logos and a fake tuner (`tune`, `card in/out`, `shot`, `off`) |
+| `emulator/radio-test.sh on` | The radio app with station names and logos and a fake tuner (`tune`, `card in/out`, `rds TEXT` for the RDS text line, `shot`, `off`) |
 | `emulator/appconnect-test.sh on` | App-Connect with two fake phones (`connected`, `tap X Y`, `shot`, `off`) |
 | `emulator/info-test.sh on` | Settings with the System information row (`version TEXT`, `tap X Y`, `shot`, `log`, `off`) |
 
@@ -33,6 +33,12 @@ library into `out/payload` in a few seconds; the emulator scripts above pick it 
 before flashing.
 
 A shell in the emulated radio: `docker exec -it rcd330-emu /home/ubuntu/mib2emu/scripts/chroot.sh`.
+
+## Tests without the emulator
+
+| Command | What it checks |
+|---|---|
+| `tests/c/run.sh` | Host C tests of the preloads' logic, the RDS text line's file and text rule among them (`test_rds_line.c`) |
 
 ## Dongle VM
 

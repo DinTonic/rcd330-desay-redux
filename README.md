@@ -75,7 +75,7 @@ programs are not modified on disk.
 - **`libwcp-carplay.so`**: a preload for the stock `carplayservice` that starts its AirPlay session over Wi-Fi
   instead of the USB cable, and fixes the audio formats and microphone packets the iPhone expects.
 - **`libwcp-appconnect.so`**, **`libwcp-radio.so`** and **`libwcp-info.so`**: preloads for the App-Connect, radio
-  and Settings apps (phone names, station names and logos, the System information row).
+  and Settings apps (phone names, station names and logos and the RDS text line, the System information row).
 - **`wcp-init`**: starts it all, watches the card switches, ejects the dongle's virtual CD, handles hot-plug and
   standby, copies logs to the card, and falls back to stock after repeated failures.
 

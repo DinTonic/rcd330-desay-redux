@@ -6,6 +6,9 @@
 #                               on the radio), the sample card (radio/fm, radio/am from ../uk-station-logos), restarted
 #   radio-test.sh tune LINE...  what the fake tuner knows; the first line is tuned at once, e.g.
 #                               radio-test.sh tune "fm 99.7 BBC R1" "fm 97.0 Heart" "fm 101.0 rotate NOW ON|SCOTT|MILLS"
+#   radio-test.sh rds TEXT [ARTIST TITLE]   a fake RDS file (/tmp/run/wcp/rds, as wcp-car writes it): the line under
+#                               the station name shows TEXT, or "ARTIST - TITLE", on FM while a PS is shown
+#   radio-test.sh rds off       the RDS file removed (no station): the line empties
 #   radio-test.sh card in|out   the sample card's radio/ folder present or not
 #   radio-test.sh stations FM_FILE [AM_FILE]   use these station lists on the card instead of the sample
 #   radio-test.sh restart       the radio app again (app 62)
@@ -85,8 +88,15 @@ on)
 off)
     x "[ -f $A/radio.orig ] && mv -f $A/radio.orig $A/radio
        [ -f $A/radio.real ] && mv -f $A/radio.real $A/radio
-       rm -rf $R/fake-tuner $S/svp/wcp/fkt.so.1 $CARD/radio $CARD/radio.out $S/svp/wcp/libwcp-radio.so $S/svp/wcp/libwcp-fake-tuner.so"
+       rm -rf $R/fake-tuner $R/rds $S/svp/wcp/fkt.so.1 $CARD/radio $CARD/radio.out $S/svp/wcp/libwcp-radio.so $S/svp/wcp/libwcp-fake-tuner.so"
     restart ;;
+rds) # the record format of src/libwcp-radio/rds_line.h, written whole and renamed over the old one, as wcp-car does
+    case ${2:-} in
+    '') echo "usage: $0 rds TEXT [ARTIST TITLE] | rds off"; exit 2 ;;
+    off) x "rm -f $R/rds" ;;
+    *) printf 'AARDS1\nseq=%s\npi=C201\npty=10\nps=TESTFM\nrt=%s\nartist=%s\ntitle=%s\n' "$(date +%s)" "$2" "${3:-}" "${4:-}" |
+           x "mkdir -p $R && cat > $R/rds.tmp && mv -f $R/rds.tmp $R/rds" ;;
+    esac ;;
 tune)
     shift
     [ $# -gt 0 ] || { echo "usage: $0 tune LINE..."; exit 2; }
@@ -115,5 +125,5 @@ tap|hold)
     m="DISPLAY=:1 xdotool mousemove $(( $2 > 400 ? $2 - 37 : $2 + 37 )) $(( $3 > 240 ? $3 - 23 : $3 + 23 )) sleep 0.2 mousemove $2 $3 sleep 0.2"
     if [ "$1" = tap ]; then x "$m click 1"; else x "$m mousedown 1 sleep 3 mouseup 1"; fi ;;
 log) x "cat $D/radio.log" ;;
-*) sed -n '2,19p' "$0"; exit 2 ;;
+*) sed -n '2,22p' "$0"; exit 2 ;;
 esac

@@ -146,6 +146,7 @@ Two of them can also come from a card, below.
 | `WCP_PROJECTING_FILES` | `/tmp/run/wcp/projecting` | Files that say a phone is projecting, each `<pid> <1\|0> ...`: no log copies to a card while one holds a `1` from a live process. The CarPlay hook writes the first; an add-on adds its own (desay-aa: Android Auto on screen) |
 | `WCP_RADIO`, `WCP_APPCONNECT`, `WCP_HOTPLUG`, `WCP_INFO` | `1` | The radio, App-Connect, plug-in and System information features |
 | `WCP_CLUSTER`, `WCP_CLUSTER_NOWPLAYING` | `1`, `1` | CarPlay route guidance and now playing for the car's cluster, when the desay-aa add-on listens ([how-it-works.md](how-it-works.md#the-cars-cluster)) |
+| `WCP_RDS_LINE` | `1` | The station's RadioText on a line under its name in the radio app ([radio-stations.md](radio-stations.md#the-rds-text-line)); `0` leaves it out from the next radio start |
 | `WCP_UI_PHONES`, `WCP_UI_ADD_PHONE`, `WCP_UI_FORGET`, `WCP_UI_IDLE` | `Phones`, `+ Add phone`, `Forget this phone?`, `CarPlay` | App-Connect labels |
 | `WCP_UI_SCREEN` | `1` | App-Connect's Phones screen ([phones-screen.md](phones-screen.md)); `0` for the Phones button and list |
 | `WCP_UI_TIPS` | `1` | The Phones screen's dialogs as the radio's own pop-ups, over the status bar like App-Connect's; `0` draws them in App-Connect |
