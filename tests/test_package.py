@@ -33,12 +33,13 @@ def members(blob):
             return {m.name: (m, t.extractfile(m).read() if m.isreg() else None) for m in t}
 s, n = members(a["svp.bin"]), members(b["svp.bin"])
 changed = sorted(k for k in s if k in n and (s[k][1] != n[k][1] or s[k][0].mode != n[k][0].mode or s[k][0].uid != n[k][0].uid))
-check("only carplayservice replaced", changed == ["./bin/carplayservice"], changed)
+check("only carplayservice and ipodservice replaced", changed == ["./bin/carplayservice", "./bin/ipodservice"], changed)
 check("no stock member removed", not set(s) - set(n))
 extra = set(n) - set(s)
 check("all additions are under ./wcp", all(k.startswith("./wcp/") for k in extra), sorted(extra)[:5])
-check("stock service preserved byte for byte", n["./wcp/stock/carplayservice"][1] == s["./bin/carplayservice"][1])
-check("service wrapper is executable", n["./bin/carplayservice"][0].mode & 0o111 == 0o111 and n["./bin/carplayservice"][1].startswith(b"#!/bin/sh"))
+for w in ("carplayservice", "ipodservice"):
+    check("stock %s preserved byte for byte" % w, n["./wcp/stock/" + w][1] == s["./bin/" + w][1])
+    check("%s wrapper is executable" % w, n["./bin/" + w][0].mode & 0o111 == 0o111 and n["./bin/" + w][1].startswith(b"#!/bin/sh"))
 for name in ("cfg80211", "8821cu", "btusb", "rfcomm"):
     d = n["./wcp/modules/%s.ko" % name][1]
     check(name + " vermagic", b"vermagic=3.14.57 SMP preempt mod_unload modversions ARMv7 thumb2 p2v8 \0" in d)
@@ -75,7 +76,7 @@ check("libwcp-info.so loads libGeneralCtrls-kanzi.so", b"libGeneralCtrls-kanzi.s
 check("version file for System information", re.fullmatch(rb"[0-9A-Za-z.\-_() ]{1,40}\n", n["./wcp/version"][1]) is not None,
       n["./wcp/version"][1])
 check("no test helper in the payload", not any(("fake" in k.lower()) for k in extra), sorted(k for k in extra if "fake" in k.lower()))
-for libname in ("libwcp-carplay.so", "libwcp-appconnect.so", "libwcp-radio.so", "libwcp-info.so"):
+for libname in ("libwcp-carplay.so", "libwcp-appconnect.so", "libwcp-radio.so", "libwcp-info.so", "libwcp-cpnav.so"):
     lib = n["./wcp/" + libname][1]
     e = elf(lib)
     check(libname + " is a dynamic ARM library", bool(e) and e[0] == 40 and 2 in e[1])

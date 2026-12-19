@@ -16,6 +16,8 @@ def put(src, dst, mode=0o755):
     os.chmod(dst, mode)
 
 put(ROOT + "/src/boot/carplayservice", payload + "/bin/carplayservice")
+# ipodservice gets a wrapper too: wired CarPlay's route guidance and now playing (libwcp-cpnav.so, docs/how-it-works.md).
+put(ROOT + "/src/boot/ipodservice", payload + "/bin/ipodservice")
 put(ROOT + "/src/boot/wcp-init", wcp + "/wcp-init")
 put(ROOT + "/src/boot/wcp.conf", wcp + "/wcp.conf", 0o644)
 put(ROOT + "/src/boot/wcp-hotplug", wcp + "/wcp-hotplug")
@@ -26,6 +28,7 @@ put(stage + "/libwcp-carplay.so", wcp + "/libwcp-carplay.so")
 put(stage + "/libwcp-appconnect.so", wcp + "/libwcp-appconnect.so")
 put(stage + "/libwcp-radio.so", wcp + "/libwcp-radio.so")
 put(stage + "/libwcp-info.so", wcp + "/libwcp-info.so")
+put(stage + "/libwcp-cpnav.so", wcp + "/libwcp-cpnav.so")
 # The version Settings > System information shows (scripts/common.sh, src/libwcp-info/wcp_info.c).
 version = os.environ.get("WCP_VERSION", "dev")
 if not version or len(version) > 40 or any(not (c.isascii() and (c.isalnum() or c in ".-_() ")) for c in version):
@@ -53,9 +56,10 @@ subprocess.run(["python3", "-I", ROOT + "/tools/popup_art.py", wcp + "/res"], ch
 subprocess.run(["python3", "-I", ROOT + "/tools/phones_art.py", wcp + "/res"], check=True)  # the Phones screen (desay-aa)
 for name in os.listdir(wcp + "/res"):
     os.chmod(wcp + "/res/" + name, 0o644)
-with tarfile.open(svp, "r:gz") as t, open(wcp + "/stock/carplayservice", "wb") as f:
-    shutil.copyfileobj(t.extractfile("./bin/carplayservice"), f)
-os.chmod(wcp + "/stock/carplayservice", 0o755)
+for name in ("carplayservice", "ipodservice"):  # the stock services the wrappers run
+    with tarfile.open(svp, "r:gz") as t, open(wcp + "/stock/" + name, "wb") as f:
+        shutil.copyfileobj(t.extractfile("./bin/" + name), f)
+    os.chmod(wcp + "/stock/" + name, 0o755)
 
 # A local build's own additions: private/payload/wcp (git-ignored; not part of this repository) is copied over /wcp,
 # keeping each file's mode.
@@ -68,7 +72,8 @@ if os.path.isdir(extra):
     print("package: private payload added")
 
 args = ["python3", "-I", ROOT + "/tools/svp_inject.py", svp, stage + "/svp.new.bin",
-        "--replace", "./bin/carplayservice=" + payload + "/bin/carplayservice"]
+        "--replace", "./bin/carplayservice=" + payload + "/bin/carplayservice",
+        "--replace", "./bin/ipodservice=" + payload + "/bin/ipodservice"]
 files = []
 for d, _, names in os.walk(wcp):
     for n in sorted(names):
@@ -105,10 +110,11 @@ lines = ["# Build manifest", "",
     "Installing it through the stock updater would also rewrite the boot components it contains and format",
     "`/svp` and `/storage`. There is no proven recovery path without serial access.", "",
     "- Base image SHA-256: `%s`" % sha(fw), "- Candidate SHA-256: `%s`" % sha(image),
-    "- Component changed: `svp.bin` only", "- Uncompressed `/svp` growth: %d bytes" % (added + os.path.getsize(payload + "/bin/carplayservice") - os.path.getsize(wcp + "/stock/carplayservice")),
+    "- Component changed: `svp.bin` only", "- Uncompressed `/svp` growth: %d bytes" % (added + sum(os.path.getsize(payload + "/bin/" + w) - os.path.getsize(wcp + "/stock/" + w) for w in ("carplayservice", "ipodservice"))),
     "- `/svp` file data: %d bytes; partition 2 in the stock `mbr.bin`: %d bytes" % (svp_used, svp_partition), "",
     "## Changed members", "", "| Member | SHA-256 |", "|---|---|",
-    "| `./bin/carplayservice` (replaced) | `%s` |" % sha(payload + "/bin/carplayservice")]
+    "| `./bin/carplayservice` (replaced) | `%s` |" % sha(payload + "/bin/carplayservice"),
+    "| `./bin/ipodservice` (replaced) | `%s` |" % sha(payload + "/bin/ipodservice")]
 lines += ["| `%s` (added) | `%s` |" % (f, sha(os.path.join(payload, f[2:]))) for f in sorted(files)]
 lines += ["", "## Not tested", "",
     "Kernel module loading, the USB dongle, Bluetooth and Wi-Fi radio operation, MFi authentication over",

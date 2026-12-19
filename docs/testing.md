@@ -39,6 +39,24 @@ A shell in the emulated radio: `docker exec -it rcd330-emu /home/ubuntu/mib2emu/
 | Command | What it checks |
 |---|---|
 | `tests/c/run.sh` | Host C tests of the preloads' logic, the RDS text line's file and text rule among them (`test_rds_line.c`) |
+| `docker run --rm -v "$PWD":/p:ro rcd330-wcp-tools sh /p/tests/test_ipodservice.sh /p` | The `ipodservice` wrapper: when the stock service runs plain and when with `libwcp-cpnav.so`. `./build.sh` runs it |
+| `tests/cpnav/run.sh` | `libwcp-cpnav.so` against the radio's own SW0317 libiAP2 ([below](#wired-carplays-route-guidance)) |
+
+### Wired CarPlay's route guidance
+
+`tests/cpnav/run.sh` runs the radio's own libiAP2 with no iPhone and no link: a harness (`tests/cpnav/harness.c`)
+binds CarPlay and iPod links, has them identify, delivers the iPhone's acceptance, authentication, a route guidance
+update, a now playing update and two rejections, and listens for the datagrams. It runs seven times: stock (packets
+captured, nothing changed), with the library, with `WCP_CLUSTER=0`, with `WCP_CLUSTER_WIRED=0`, with nobody listening,
+with `WCP_CLUSTER_NOWPLAYING=0`, and on the add-on's socket beside a stale `cluster.sock`. `tests/cpnav/check.py`
+compares them (47 checks): the identification is the stock one plus parameter 30 and the added message IDs, 0x5200
+and 0x5000 go out only after authentication, the messages reach the socket, a rejection sends the stock
+identification again and writes the right flag, an iPod link and every switched-off run are byte-identical to stock.
+
+It needs Docker and the work volume of a full `./build.sh` (`svp.bin`) and of `emulator/prepare.sh` (the radio's root
+file system, `targetfs.ext4`): the firmware's libraries are unpacked from them into a temporary folder under `out/`,
+and removed at the end. The library and the harness are built with the radio's own compiler; the runs use the
+firmware's own loader, on ARM in the tools image. About a minute.
 
 ## Dongle VM
 

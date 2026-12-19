@@ -40,5 +40,7 @@ reuse what earlier builds left in the Docker volume `rcd330-wcp-work`, so the ke
 
 ## Tests
 
-`tests/` runs without a radio: the image checks, the station-list parser (`test_stations.c`), and shell tests of
-`wcp-init` (re-plug, radio and App-Connect mounts). The emulator tests are in [testing.md](testing.md).
+`tests/` runs without a radio: the image checks, the station-list parser (`test_stations.c`), the host C tests
+(`tests/c/run.sh`), shell tests of `wcp-init` (re-plug, radio and App-Connect mounts) and of the `ipodservice` wrapper,
+and `libwcp-cpnav.so` against the radio's own libiAP2 (`tests/cpnav/run.sh`). The emulator tests are in
+[testing.md](testing.md).
