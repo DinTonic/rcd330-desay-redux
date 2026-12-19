@@ -81,6 +81,7 @@ class Peer:
 class Control:
     """libwcp-carplay's side of /tmp/run/wcp/carplay.sock."""
     def __init__(self):
+        if os.path.exists(CTL): os.unlink(CTL)  # an earlier run's, in the same test
         self.l = socket.socket(socket.AF_UNIX); self.l.bind(CTL); self.l.listen(1); self.c = None
     def serve(self):
         self.c, _ = self.l.accept()
