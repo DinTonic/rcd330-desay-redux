@@ -22,7 +22,17 @@ def parts(d):
 stock = open(stock_path, "rb").read(); new = open(image_path, "rb").read()
 a, b = parts(stock), parts(new)
 check("same components", list(a) == list(b), list(b))
-check("only svp.bin differs", [k for k in a if a[k] != b[k]] == ["svp.bin"])
+# The radio MCU firmware (docs/radio-mcu.md): stock, unless the build was asked for the CAN bridge (WCP_RADIO_BIN=1).
+radio_on = os.environ.get("WCP_RADIO_BIN", "0") == "1"
+diff = sorted(k for k in a if a[k] != b[k])
+check("only svp.bin and radio.bin differ" if radio_on else "only svp.bin differs (radio.bin is stock)",
+      diff == (["radio.bin", "svp.bin"] if radio_on else ["svp.bin"]), diff)
+if radio_on:
+    sys.path.insert(0, "/p/tools/radio-bin")
+    import ext_build
+    want = ext_build.LOCK.get((hashlib.md5(a["radio.bin"]).hexdigest(), "bridge", ext_build.DEFAULT_AUDIO_SOURCE, True))
+    check("radio.bin is the gated CAN bridge image (md5 %s)" % want, hashlib.md5(b["radio.bin"]).hexdigest() == want,
+          hashlib.md5(b["radio.bin"]).hexdigest())
 md5 = open(image_path + ".md5").read().split()[0]
 check("md5 file matches", md5 == hashlib.md5(new).hexdigest())
 
@@ -85,6 +95,21 @@ for f in ("wcp.conf", "wcp-init", "wcp-hotplug", "firmware/rtl8821c_fw.bin", "fi
           "res/wcp-list-N.png", "res/wcp-list-P.png", "res/wcp-del-N.png", "res/wcp-del-P.png",
           "res/wcp-kind-cp.png", "res/wcp-kind-aa.png"):
     check("present: " + f, "./wcp/" + f in n)
+# wcp.conf: the bridge's Linux side (WCP_MCU_BRIDGE, wcp-car) is on exactly when the update carries the bridge's
+# radio.bin (docs/radio-mcu.md); otherwise the file is the source's, byte for byte.
+conf_src = "/p/private/payload/wcp/wcp.conf"
+conf_src = open(conf_src if os.path.isfile(conf_src) else "/p/src/boot/wcp.conf", "rb").read()
+conf = n["./wcp/wcp.conf"][1]
+bridge = [l.split(b"=", 1)[1].split(b"#")[0].strip() for l in conf.split(b"\n") if l.startswith(b"WCP_MCU_BRIDGE=")]
+if not radio_on:
+    check("wcp.conf is the source's, unchanged (WCP_MCU_BRIDGE only with the bridge's radio.bin)", conf == conf_src)
+elif re.search(rb"(?m)^WCP_MCU_BRIDGE=", conf_src):
+    check("wcp.conf: WCP_MCU_BRIDGE=1, its comment and every other line kept",
+          bridge[-1:] == [b"1"] and conf == re.sub(rb"(?m)^WCP_MCU_BRIDGE=[^\s#]*", b"WCP_MCU_BRIDGE=1", conf_src), bridge)
+else:
+    check("wcp.conf: WCP_MCU_BRIDGE=1 added with a comment, every other line kept",
+          bridge == [b"1"] and conf.startswith(conf_src)
+          and re.fullmatch(rb"\n?WCP_MCU_BRIDGE=1 +# [^\n]+\n", conf[len(conf_src):]) is not None, conf[len(conf_src):])
 # A local build's own checks (private/, git-ignored; not part of this repository), with the same check() and n.
 if os.path.isfile("/p/private/tests/test_private.py"):
     exec(open("/p/private/tests/test_private.py").read())

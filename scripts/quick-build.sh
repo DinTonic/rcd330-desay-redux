@@ -24,6 +24,7 @@ in_kernel bash /p/scripts/build_vp_player.sh /w/kernel/toolchain/bin/arm-linux-g
 in_kernel bash /p/scripts/build_mirror.sh /w/kernel/toolchain/bin/arm-linux-gnueabihf- /w/dl /w/mirror /w/stage/bin/wcp-mirror
 in_kernel bash /p/scripts/build_test_helpers.sh
 in_tools bash /p/scripts/build_userspace.sh
+build_radio_bin   # only with WCP_RADIO_BIN=1 (docs/radio-mcu.md)
 in_tools python3 -I /p/scripts/package.py "$FW" /w/fw/svp.bin /w/stage /out
 in_tools python3 -I /p/tests/test_package.py "$FW" /out
 # wcp-init and the wrapper with stubbed hardware, as in ./build.sh.

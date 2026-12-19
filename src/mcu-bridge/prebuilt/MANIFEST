@@ -1,0 +1,10 @@
+# Written by tools/radio-bin/ext_build.py prebuild. Do not edit: the default build checks the flags, the
+# defines and every hash against the files.
+compiler Apple clang version 21.0.0 (clang-2100.1.1.101)
+flags -target thumbv7em-none-eabi -mcpu=cortex-m7 -mthumb -mfloat-abi=soft -Os -ffreestanding -fno-builtin -fno-pic -fno-exceptions -fno-unwind-tables -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections -fno-common -Wall -Wextra -Werror -Wno-unused-parameter
+defines AUDIO_SOURCE_PATCH=1
+source bridge.c 232a09348a9e0c2ca3e14af41fa683f4c759c75316b7bb598e813dc420f7de69
+source stub.s 17c0a7f4e3f3dd3cdbe6b843b82e3dc7825fb62abb24190c30c54c29580b9e7b
+source stock_pq0317.h 3d6476298a53eef11c91a2d42ed4d080c828daf2a1762caf0bc492982d1fba67
+object bridge.c.o f76fa8883a378b7711d0329d3a605872145fe64b4176f79ac0cdd4febe6e9afb
+object stub.s.o dd338ec8f953fd9445f306e5ce9173d7c82df13018ddcf7ff9c7bc8d7b8a0eec

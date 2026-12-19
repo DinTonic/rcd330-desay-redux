@@ -11,6 +11,7 @@ in_kernel bash /p/scripts/build_kernel.sh
 in_kernel bash /p/scripts/build_test_helpers.sh
 in_tools python3 -I /p/tools/check-imports.py /w/fw/radio.symvers /w/kernel/wcp /w/kernel/drv
 in_tools bash /p/scripts/build_userspace.sh
+build_radio_bin   # only with WCP_RADIO_BIN=1 (docs/radio-mcu.md)
 in_tools python3 -I /p/scripts/package.py "/fw/$(basename "$FIRMWARE")" /w/fw/svp.bin /w/stage /out
 in_tools python3 -I /p/tests/test_package.py "/fw/$(basename "$FIRMWARE")" /out
 # wcp-init and the wrapper with stubbed hardware: plug-in, standby, restarts, settings order (about 2 minutes).
