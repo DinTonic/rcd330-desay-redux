@@ -27,7 +27,8 @@ Wi-Fi. Everything added lives in `/svp/wcp`; no stock program is changed on disk
 | `hostapd`, `udhcpd` | The access point and its DHCP |
 | `libwcp-carplay.so` | In `carplayservice`: Wi-Fi start, the audio formats and microphone packets the iPhone expects, a second session in one drive, standby |
 | `libwcp-appconnect.so` | In App-Connect: the phone's name instead of "Realtek", the Phones button, no USB power cut for the dongle |
-| `libwcp-radio.so` | In the radio app: station names and preset logos |
+| `libwcp-radio.so` | In the radio app: station names and preset logos, and the RDS text line ([radio-stations.md](radio-stations.md)) |
+| `libwcp-cpnav.so` | In `ipodservice`: route guidance and now playing for the car's cluster from a cabled iPhone ([below](#wired-carplay)) |
 | `libwcp-info.so` | In Settings: the `Wireless CarPlay:330 Air <version>` row in System information |
 | `dropbear` | SSH |
 | `wcp-init` | Starts everything, watches cards, handles the dongle being plugged or unplugged and the car's standby, copies logs |
@@ -56,6 +57,9 @@ point, SSH and `wcpd`. If any step fails, stock CarPlay keeps running.
   or AirPlay ends while no `wcpd` is connected, `libwcp-carplay.so` ends the session itself, so wired CarPlay works
   again at once. A `wcpd` that connects while AirPlay is up is told so straight away.
 - **Standby.** A dongle plugged in while the radio is in standby is brought up when the radio is on again.
+
+`/svp/bin/ipodservice`, which runs iAP2 for an iPod or a cabled iPhone, is replaced the same way, its stock program kept
+as `/svp/wcp/stock/ipodservice` ([below](#wired-carplay)).
 
 The App-Connect, radio and Settings apps are handled the same way: a copy of the app's folder in RAM, with the
 library added, is mounted over the stock folder at start-up. The stock app on disk is untouched, and after three
@@ -209,21 +213,54 @@ The phone keeps its own pairing; forget **RCD330 AIR** in its Bluetooth settings
 
 ## The car's cluster
 
-On a radio that also has the desay-aa Android Auto add-on, the instrument cluster can show CarPlay's turn-by-turn
-arrows and the playing track. The add-on draws them; `wcpd` only asks the iPhone for them and passes them on
-(`src/wcp/src/cluster.rs`):
+With the patched radio.bin, the instrument cluster can show CarPlay's turn-by-turn arrows and the playing track.
+`wcp-car` sends them to the cluster ([cluster-and-rds.md](cluster-and-rds.md)), or the desay-aa Android Auto add-on
+does on its own image. `wcpd` only asks the iPhone for them and passes them on (`src/wcp/src/cluster.rs`):
 
 - **Asking.** In the iAP2 session inside AirPlay (not the Bluetooth one), the identification adds the
   RouteGuidanceDisplayComponent (parameter 30) and the route guidance and now-playing messages. Once identified
   and authenticated, `wcpd` sends StartRouteGuidanceUpdates (0x5200) and StartNowPlayingUpdates (0x5000).
 - **Passing on.** The iPhone's 0x5201, 0x5202, 0x5204 and 0x5001 go unchanged, as datagrams, to
-  `/tmp/run/aa/cpnav.sock`, in the format the add-on's wired path uses (link number 64).
-- **Only when wanted.** Nothing is declared while nobody listens on that socket, so without the add-on the
+  `/tmp/run/wcp/cluster.sock` (`wcp-car`), or to `/tmp/run/aa/cpnav.sock` (the add-on) when only that one listens.
+  They use the format of the wired path, which sends the same from `ipodservice` (link number 64).
+- **Only when wanted.** Nothing is declared while nobody listens on either socket, so without them the
   identification is the same as before. `WCP_CLUSTER=0` turns it off; `WCP_CLUSTER_NOWPLAYING=0` keeps now
   playing out.
 - **A rejection.** If the iPhone rejects an identification that declared them, it goes out again at once without
   them, and a flag file keeps them off: `/storage/data/wcp/cluster-np.rejected` (now playing, when it was declared)
   or `cluster-nav.rejected` (both). Delete the file to try again.
+
+### Wired CarPlay
+
+A cabled iPhone's iAP2 does not run in `wcpd` but in the stock `ipodservice` (`libiAP2.so` over the USB gadget,
+`/dev/ttyGS0`), whose CarPlay identification declares neither. `libwcp-cpnav.so`, preloaded into it, adds them
+(`src/libwcp-cpnav/wcp_cpnav.c`), with the same messages and datagrams as `wcpd`:
+
+- **The wrapper.** `/svp/bin/ipodservice` is replaced by a small wrapper (`src/boot/ipodservice`); the stock program
+  is kept, byte for byte, as `/svp/wcp/stock/ipodservice`, so `procguard` and `pidof` still see `ipodservice`. The
+  wrapper runs it plain (no preload, nothing else changed) on `wcp-off`, `WCP_CLUSTER=0`, `WCP_CLUSTER_WIRED=0`,
+  `cluster-nav.rejected`, a missing library, or three starts in a row that did not last 90 seconds (`ipod-fails`,
+  cleared by a run that lasts or by a `wcp-on` card). Otherwise it preloads the library.
+- **Only SW0317's libiAP2.** The library checks its BuildID (`92c7dddf7c18984cddfd0eccf2880dfc8e350221`), the code
+  and the table it relies on in memory, and every symbol, and otherwise passes every call through. iPod links (no
+  CarPlay) are never touched.
+- **Through the PLT, no binary patch.** After the stock copy of a CarPlay link's message tables (`iAP2_OptionCpy`) it
+  adds route guidance's (and now playing's) messages with a handler of its own, and wraps the identification's
+  accepted and rejected and the authentication's callbacks; the identification (`link_PutPacketInSequence`) gets
+  parameter 30. Once identified and authenticated it sends 0x5200, then 0x5000.
+- **Passing on.** The iPhone's 0x5201, 0x5202, 0x5204 and 0x5001 go unchanged as datagrams to
+  `/tmp/run/wcp/cluster.sock`, or, when nobody listens there, to the add-on's `/tmp/run/aa/cpnav.sock`. The link
+  number is libiAP2's, 1 to 16 (`wcpd`'s is 64). As for `wcpd`, nothing is declared while nobody listens on either,
+  so the identification is then the stock one.
+- **A rejection** puts the link back to its stock tables before the stock code sends the identification again, so
+  the iPhone gets exactly the stock one. As `wcpd` does, it is put on route guidance and now playing only when it
+  names parameter 6, 7 or 30, or nothing, and then in the same two flag files, which both paths share. After
+  `cluster-nav.rejected` the next cabled link is stock at once, and the wrapper keeps `ipodservice` stock from its
+  next start.
+- **Its log** is `cpnav.log` ([switches-and-logs.md](switches-and-logs.md#logs)).
+
+`tests/cpnav/run.sh` runs the library against the radio's own libiAP2 ([testing.md](testing.md)). This port has not
+yet run in a car; its hooks and SW0317 offsets are those of the desay-aa add-on's `libcpnav.so`.
 
 ## System information
 

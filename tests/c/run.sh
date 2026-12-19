@@ -45,3 +45,7 @@ $CC -std=gnu99 -Wall -Wextra -Werror -O1 -g -I"$ROOT/src/libwcp-carplay" \
 $CC -std=gnu99 -Wall -Wextra -Werror -O1 -g -o "$OUT/test_screen_stream" "$ROOT/tests/c/test_screen_stream.c" \
     $( [ "$(uname)" = Darwin ] || echo -ldl )
 "$OUT/test_screen_stream"
+# The radio app's RDS text line: the file it reads, what it shows, and its switch (src/libwcp-radio/rds_line.h).
+$CC -std=gnu99 -Wall -Wextra -Werror -O1 -g -I"$ROOT/src/libwcp-radio" \
+    -o "$OUT/test_rds_line" "$ROOT/tests/c/test_rds_line.c"
+"$OUT/test_rds_line"

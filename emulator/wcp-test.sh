@@ -233,17 +233,32 @@ check "a session that ends by itself keeps the car for its phone (held=)" $?
 x "grep -aq 'session ended by itself: the Android Auto session ended' $S/storage/data/wcp/wcp.log"; check "wcpd says why" $?
 running; check "service still running after the leases" $?
 
-echo "== the car's cluster over the AirPlay tunnel (docs/how-it-works.md)"
+echo "== the car's cluster over the AirPlay tunnel (docs/how-it-works.md, docs/cluster-and-rds.md)"
 # wcpd alone (still in test mode), against a stand-in for libwcp-carplay's control socket that starts the iAP2
-# session inside AirPlay, with a cluster program listening.
+# session inside AirPlay. Three times: wcp-car itself listening (its car.log is read), a stand-in in wcp-car's place
+# (the datagrams checked byte for byte), and a stand-in on the Android Auto add-on's socket with wcp-car stopped.
 x "pkill -9 -f '[/]svp/wcp/wcp-init$'; pkill -9 -f '[/]svp/wcp/bin/wcpd'; true"
 x "mv $S/tmp/run/wcp/carplay.sock $S/tmp/run/wcp/carplay.sock.real"
 docker cp -q "$ROOT/tests/fake_iphone_tunnel.py" $C:/tmp/fake_iphone_tunnel.py
-timeout 180 docker exec $C python3 -I /tmp/fake_iphone_tunnel.py $S $S/tmp/wcp-test/wcpd-tunnel.log \
-    $B/scripts/chroot.sh /svp/wcp/bin/wcpd /tmp/run/wcp/ap.env; check "route guidance and now playing over the tunnel" $?
+tunnel() { # CLUSTER_SOCK
+    timeout 180 docker exec -e CLUSTER_SOCK="$1" $C python3 -I /tmp/fake_iphone_tunnel.py $S $S/tmp/wcp-test/wcpd-tunnel.log \
+        $B/scripts/chroot.sh /svp/wcp/bin/wcpd /tmp/run/wcp/ap.env
+}
+wait_for "test -S $S/tmp/run/wcp/cluster.sock && grep -q 'cpnav: listening on' $S/storage/data/wcp/car.log" 30
+check "wcp-car runs (started by the card watcher) and listens on cluster.sock" $?
+tunnel ""; check "the tunnel's session with wcp-car listening" $?
+x "grep -q 'cpnav: link 64: CarPlay identified with route guidance' $S/storage/data/wcp/car.log &&
+   grep -q 'cpnav: route guidance on' $S/storage/data/wcp/car.log &&
+   grep -q 'cpnav: now playing .*Song' $S/storage/data/wcp/car.log &&
+   grep -q 'cpnav: link 64: down' $S/storage/data/wcp/car.log"; check "wcp-car took the route guidance and now playing" $?
+x "grep -a 'cpnav' $S/storage/data/wcp/car.log | tail -6" | cut -c1-160
+x "pkill -9 -f '[/]svp/wcp/wcp-init car'; pkill -9 -f '[/]svp/wcp/bin/wcp-car'; rm -f $S/tmp/run/wcp/car.pid; true"
+tunnel /tmp/run/wcp/cluster.sock; check "route guidance and now playing over the tunnel, to wcp-car's socket" $?
+x "rm -f $S/tmp/run/wcp/cluster.sock"
+tunnel /tmp/run/aa/cpnav.sock; check "the same to the add-on's socket while wcp-car does not listen" $?
 x "grep -aE 'cluster|0x52|0x50' $S/tmp/wcp-test/wcpd-tunnel.log | tail -12" | cut -c1-160
 x "grep -aq 'identification with route guidance and now playing for the cluster' $S/tmp/wcp-test/wcpd-tunnel.log"; check "wcpd logs what it declared" $?
-x "rm -f $S/tmp/run/wcp/carplay.sock $S/tmp/run/aa/cpnav.sock; mv $S/tmp/run/wcp/carplay.sock.real $S/tmp/run/wcp/carplay.sock
+x "rm -f $S/tmp/run/wcp/carplay.sock $S/tmp/run/aa/cpnav.sock $S/tmp/run/wcp/cluster.sock; mv $S/tmp/run/wcp/carplay.sock.real $S/tmp/run/wcp/carplay.sock
    rmdir $S/tmp/run/aa 2>/dev/null; true"
 
 echo; [ $fails = 0 ] && echo "RESULT PASS" || echo "RESULT FAIL ($fails)"

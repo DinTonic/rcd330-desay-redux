@@ -17,6 +17,11 @@ scripts/quick-build.sh                      # after a full build: only src/ rebu
 Use `./build.sh` after changing `kernel/`, `config/` or the firmware; `quick-build.sh` for changes in `src/`. Both
 reuse what earlier builds left in the Docker volume `rcd330-wcp-work`, so the kernel is not rebuilt each time.
 
+`WCP_RADIO_BIN=1` in front of either also puts the radio MCU firmware with a CAN bridge into the update, built from
+your firmware's own `radio.bin` and checked by every gate, and sets `WCP_MCU_BRIDGE=1` in the payload's `wcp.conf`
+([radio-mcu.md](radio-mcu.md)). The MCU image and its log are in `out/mcu/`; never copy them to a card. Without the
+switch the update keeps the stock `radio.bin`, and `wcp.conf` is unchanged.
+
 | Output | Contents |
 |---|---|
 | `out/6RD_035_187B_TR7247_SW0317_20200303.bin` and `.md5` | The update image |
@@ -36,9 +41,13 @@ reuse what earlier builds left in the Docker volume `rcd330-wcp-work`, so the ke
 5. Builds `wcpd`, `hostapd`, `dropbear` (server, client and key tools), `rtk-btfw`, `wcp-eject`, `vp-player` (with
    mbedTLS) and the preload libraries, and runs the `wcpd` unit tests on ARM.
 6. Adds the payload to `svp.bin`, rebuilds the update image (`tools/desay_repack.py`) and checks that nothing else
-   changed (`tests/test_package.py`).
+   changed (`tests/test_package.py`). With `WCP_RADIO_BIN=1`, `radio.bin` is replaced too, after its gates
+   (`scripts/build_radio_bin.sh`).
 
 ## Tests
 
-`tests/` runs without a radio: the image checks, the station-list parser (`test_stations.c`), and shell tests of
-`wcp-init` (re-plug, radio and App-Connect mounts). The emulator tests are in [testing.md](testing.md).
+`tests/` runs without a radio: the image checks, the station-list parser (`test_stations.c`), the host C tests
+(`tests/c/run.sh`), shell tests of `wcp-init` (re-plug, radio and App-Connect mounts, the `wcp-car` loop) and of the
+`ipodservice` wrapper, and `libwcp-cpnav.so` against the radio's own libiAP2 (`tests/cpnav/run.sh`). The emulator tests
+are in [testing.md](testing.md). The radio MCU tools have their own tests: `scripts/test_mcu.sh`
+([radio-mcu.md](radio-mcu.md#tests)).

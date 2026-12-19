@@ -1,0 +1,11 @@
+[package]
+name = "rcf-lite"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Wire-compatible RCF 2.x (runtime version 12) over TCP, as the VW RCD330 (Desay SVP) services speak it"
+
+[dependencies]
+
+[lib]
+doctest = false

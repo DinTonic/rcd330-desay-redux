@@ -1,0 +1,38 @@
+#!/bin/sh
+# Replaces /svp/bin/ipodservice (init.sh: svp_start_service -7 ipodservice, under procguard), the stock service that runs
+# iAP2 for an iPod or a cabled iPhone. The stock program is kept as /svp/wcp/stock/ipodservice, under the same name, so
+# procguard and pidof see ipodservice as before. Any doubt means it runs unmodified. Otherwise it runs with
+# libwcp-cpnav.so preloaded, which has a cabled iPhone's CarPlay also send route guidance and now playing for the car's
+# cluster, while a program listens for them (docs/how-it-works.md, "The car's cluster").
+W=/svp/wcp
+D=/storage/data/wcp
+S=$W/stock/ipodservice
+# Settings in wcp-init's order: the defaults, an add-on's wcp.d/*.conf in name order, then the local copy, which wins.
+for f in "$W/wcp.conf" "$W"/wcp.d/*.conf "$D/wcp.conf"; do
+    [ -f "$f" ] && . "$f" 2>/dev/null
+done
+note() { read -r up _ < /proc/uptime; echo "[$up] [ipodservice] $*" >> "$D/cpnav.log"; } 2>/dev/null
+
+fails=$(cat "$D/ipod-fails" 2>/dev/null)
+case "$fails" in ''|*[!0-9]*) fails=0 ;; esac
+why=
+if [ -e "$D/wcp-off" ]; then why="wcp-off"
+elif [ "${WCP_CLUSTER:-1}" != 1 ]; then why="WCP_CLUSTER=$WCP_CLUSTER"
+elif [ "${WCP_CLUSTER_WIRED:-1}" != 1 ]; then why="WCP_CLUSTER_WIRED=$WCP_CLUSTER_WIRED"
+elif [ -e "$D/cluster-nav.rejected" ]; then why="an iPhone rejected route guidance ($D/cluster-nav.rejected)"
+elif [ ! -f "$W/libwcp-cpnav.so" ]; then why="libwcp-cpnav.so missing"
+elif [ "$fails" -ge "${WCP_MAX_BOOT_FAILS:-3}" ]; then why="$fails starts in a row that did not last 90 s (wcp-on clears it)"
+fi
+[ -n "$why" ] && { note "stock: $why"; exec "$S" "$@"; }
+
+# Counted as a failed start until it has run for 90 seconds, committed before anything else starts.
+echo $((fails + 1)) > "$D/ipod-fails" 2>/dev/null || { note "stock: $D not writable"; exec "$S" "$@"; }
+sync
+# The clearing runs on its own (init's child, not the service's: no zombie left in ipodservice). After exec this
+# shell's pid is the service's.
+pid=$$
+( ( sleep "${WCP_IPOD_STABLE_SECS:-90}" # tests only: shorter
+    read -r c < "/proc/$pid/comm" && [ "$c" = ipodservice ] && echo 0 > "$D/ipod-fails" ) </dev/null >/dev/null 2>&1 & )
+note "with libwcp-cpnav.so (start $((fails + 1)))"
+WCP_CLUSTER=1 WCP_CLUSTER_WIRED=1 WCP_CLUSTER_NOWPLAYING="${WCP_CLUSTER_NOWPLAYING:-1}" \
+    LD_PRELOAD="$W/libwcp-cpnav.so${LD_PRELOAD:+:$LD_PRELOAD}" exec "$S" "$@"

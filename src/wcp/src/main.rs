@@ -457,10 +457,11 @@ fn main() {
         on: get("WCP_CLUSTER", "1") == "1",
         now_playing: get("WCP_CLUSTER_NOWPLAYING", "1") == "1",
         sock: cluster::SOCK.into(),
+        fallback: cluster::ADDON_SOCK.into(),
         state: cluster::STATE_DIR.into(),
     };
     log(&if cluster.on {
-        format!("cluster: route guidance{} for a listener on {}", if cluster.now_playing { " and now playing" } else { "" }, cluster.sock.display())
+        format!("cluster: route guidance{} for a listener on {} or {}", if cluster.now_playing { " and now playing" } else { "" }, cluster.sock.display(), cluster.fallback.display())
     } else {
         "cluster: off (WCP_CLUSTER=0)".to_string()
     });

@@ -295,6 +295,41 @@ i=0; while [ -e "$D/card.conf" ] && [ "$i" -lt 8 ]; do sleep 1; i=$((i + 1)); do
 [ ! -e "$D/card.conf" ] && ok "cards: a card's wcp.conf without them clears them" || bad "cards: card.conf stays"
 rm -rf /media/sdcard0 /media/sdcard1
 
+# wcp-car: one loop per boot (wcp-init car, as the card watcher starts it), every WCP_ setting in its environment
+# (the local copy's too), again after an exit, and none with wcp-off.
+stub wcp-car 'echo $$ >> /tmp/fake/car.runs; env | grep "^WCP_" > /tmp/fake/car.env
+while [ ! -e /tmp/fake/car-exit ]; do sleep 1; done; rm -f /tmp/fake/car-exit; exit 3'
+nruns() { lines "$F/car.runs"; }
+sh "$W/wcp-init" car </dev/null >/dev/null 2>&1 &
+i=0; while [ "$(nruns)" -lt 1 ] && [ "$i" -lt 10 ]; do sleep 1; i=$((i + 1)); done
+[ "$(nruns)" = 1 ] && ok "car: wcp-car started" || bad "car: wcp-car started $(nruns) times"
+grep -qx 'WCP_AA_PORT=2222' "$F/car.env" && grep -qx 'WCP_CAR=1' "$F/car.env" && grep -q '^WCP_NAME=' "$F/car.env" &&
+    ok "car: the WCP_ settings in its environment, the local copy's included" || { bad "car: its environment"; cat "$F/car.env"; }
+sh "$W/wcp-init" car </dev/null >/dev/null 2>&1; sleep 2
+[ "$(nruns)" = 1 ] && [ "$(pidof wcp-car | wc -w)" -le 1 ] && ok "car: a second start while the loop lives starts nothing" ||
+    bad "car: a second start made $(nruns) runs"
+: > "$F/car-exit"
+i=0; while [ "$(nruns)" -lt 2 ] && [ "$i" -lt 15 ]; do sleep 1; i=$((i + 1)); done
+[ "$(nruns)" = 2 ] && grep -q 'wcp-car exited (1) with status 3' "$D/wcp.log" && ok "car: started again after an exit, noted" ||
+    bad "car: $(nruns) runs after an exit"
+kill "$(cat "$R/car.pid")" 2>/dev/null; for p in $(pidof wcp-car); do kill "$p" 2>/dev/null; done; rm -f "$R/car.pid" "$F/car.runs"
+: > "$D/wcp-off"; sh "$W/wcp-init" car </dev/null >/dev/null 2>&1; sleep 1
+[ "$(nruns)" = 0 ] && ok "car: none with wcp-off" || bad "car: wcp-car ran with wcp-off"
+# The card watcher starts the loop within a minute when none runs (wcp-off gone while the radio runs), and only one.
+rm -f "$D/wcp-off"
+i=0; while [ "$(nruns)" -lt 1 ] && [ "$i" -lt 70 ]; do sleep 1; i=$((i + 1)); done
+sleep 2
+[ "$(nruns)" = 1 ] && alive "$R/car.pid" && ok "car: the card watcher started the loop again ($i s)" ||
+    bad "car: $(nruns) runs from the card watcher in $i s"
+# Raising a priority again needs CAP_SYS_NICE, which root has on the radio but a plain container does not.
+if sh -c 'renice 19 -p $$ && renice 0 -p $$' >/dev/null 2>&1; then
+    nice=$(cut -d' ' -f19 "/proc/$(cat "$R/car.pid")/stat" 2>/dev/null)
+    [ "$nice" = 0 ] && ok "car: the loop runs at normal priority, not the watcher's" || bad "car: the loop's nice is $nice, not 0"
+else
+    echo "skip car: the loop's priority (this container cannot raise a priority: no CAP_SYS_NICE)"
+fi
+kill "$(cat "$R/car.pid")" 2>/dev/null; for p in $(pidof wcp-car); do kill "$p" 2>/dev/null; done
+
 kill "$(cat "$R/cards.pid")" 2>/dev/null
 for p in $(pidof wcpd) $(pidof sleep); do kill "$p" 2>/dev/null; done
 [ "$fails" = 0 ] && { echo "RESULT PASS"; exit 0; }

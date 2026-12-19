@@ -222,7 +222,8 @@ impl<'a, T: Transport, P: Platform> Session<'a, T, P> {
         self.features = features;
         if self.features.any() {
             self.note(&format!("identification with {} for the cluster", self.features.describe()));
-            self.cluster.get_or_insert_with(|| cluster::Link::new(&self.cfg.cluster.sock));
+            let path = self.cfg.cluster.target().unwrap_or_else(|| self.cfg.cluster.sock.clone());
+            self.cluster.get_or_insert_with(|| cluster::Link::new(&path));
         }
         let b = proto::identification(&self.cfg.name, self.cfg.bt_mac, exclude, self.features);
         self.send_msg(proto::ID_INFO, &b)
@@ -706,7 +707,7 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let rx = std::os::unix::net::UnixDatagram::bind(d.join("cpnav.sock")).unwrap();
         rx.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let s = cluster::Settings { on: true, now_playing: true, sock: d.join("cpnav.sock"), state: d.clone() };
+        let s = cluster::Settings { on: true, now_playing: true, sock: d.join("cluster.sock"), fallback: d.join("cpnav.sock"), state: d.clone() };
         (d, rx, s)
     }
 

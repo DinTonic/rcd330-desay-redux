@@ -25,7 +25,7 @@ MEDIA="/media/sdcard0 /media/sdcard0/p1 /media/sdcard1 /media/hub_sdcard0 /media
 # Logs on /storage. Each file is capped: the first WCP_LOG_CAP_KB of a start is kept as .first, the
 # latest as .prev plus the live file. At the next start the three are merged into .1 (first part plus the
 # end), and wcp.log also keeps .2. Worst case for everything together is about 3 MB with the default cap.
-LOGS="wcp.log carplay.log hostapd.log carplayservice.log ssh.log appconnect.log radio.log info.log vp-player.log mirror.log"
+LOGS="wcp.log carplay.log hostapd.log carplayservice.log ssh.log appconnect.log radio.log info.log vp-player.log mirror.log car.log cpnav.log"
 # Optional hooks in $W/hooks (a local build's additions; none in the standard image) may name more logs.
 [ -f "$W/hooks/logs" ] && LOGS="$LOGS $(cat "$W/hooks/logs")"
 CAP=$((${WCP_LOG_CAP_KB:-128} * 1024))
@@ -416,6 +416,48 @@ card_in() { # MOUNTPOINT
     return 0
 }
 
+# wcp-car (docs/cluster-and-rds.md): the car side, for the whole boot: the radio MCU's CAN bridge on a radio with the
+# patched radio.bin (docs/radio-mcu.md), the cluster's route guidance and track, RDS for the radio app's RadioText line,
+# the car's data. Again after each exit, as wcpd is: at most WCP_MAX_DAEMON_RESTARTS exits in a row, where a run of at
+# least WCP_DAEMON_STABLE_SECS starts the count again, and after that limit car.gaveup keeps it off until the next boot.
+# One loop at a time: the card watcher starts it, and again within a minute when none runs (the payload installed or
+# wcp-off removed while the radio runs). None with wcp-off or WCP_CAR=0 (an add-on that does all of this itself, as
+# the Android Auto one, sets that). Its log is car.log.
+run_car() {
+    [ "${WCP_CAR:-1}" = 1 ] && [ -x "$W/bin/wcp-car" ] && [ ! -e "$D/wcp-off" ] || return 0
+    # The pid file is claimed with noclobber (O_EXCL), so two starts at once cannot both run; a dead loop's is replaced.
+    if ! ( set -C; echo $$ > "$R/car.pid" ) 2>/dev/null; then
+        _p=; { read -r _p < "$R/car.pid"; } 2>/dev/null
+        [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null && return 0
+        rm -f "$R/car.pid"
+        ( set -C; echo $$ > "$R/car.pid" ) 2>/dev/null || return 0
+    fi
+    # Normal priority, as wcpd: the card watcher that starts it runs at the lowest, and the cluster's frames must not
+    # wait behind a session's video.
+    renice 0 -p $$ >/dev/null 2>&1
+    # wcp-car reads its settings from the environment: every WCP_ setting as wcp.conf, wcp.d and the local copy left it.
+    for _v in $(set | sed -n 's/^\(WCP_[A-Z0-9_]*\)=.*/\1/p'); do export "$_v"; done
+    _n=0
+    while [ "$_n" -lt "${WCP_MAX_DAEMON_RESTARTS:-5}" ]; do
+        read -r _t _ < /proc/uptime; _t=${_t%.*}
+        "$W/bin/wcp-car" >>"$D/car.log" 2>&1
+        _rc=$?
+        read -r _u _ < /proc/uptime; _u=$(( ${_u%.*} - _t ))
+        [ "$_u" -ge "${WCP_DAEMON_STABLE_SECS:-600}" ] && _n=0
+        _n=$((_n + 1))
+        note "wcp-car exited ($_n) with status $_rc after $_u s"
+        sleep 5
+    done
+    note "wcp-car restart limit reached"
+    : > "$R/car.gaveup"
+}
+# For the card watcher: shell built-ins only, as it runs every minute.
+car_wanted() {
+    [ "${WCP_CAR:-1}" = 1 ] && [ -x "$W/bin/wcp-car" ] && [ ! -e "$D/wcp-off" ] && [ ! -e "$R/car.gaveup" ] || return 1
+    _p=; { read -r _p < "$R/car.pid"; } 2>/dev/null
+    [ -z "$_p" ] || ! kill -0 "$_p" 2>/dev/null
+}
+
 # The card watcher, every 2 seconds for the whole boot (docs/switches-and-logs.md; docs/how-it-works.md, "The helpers
 # and the CPU"): card switches, settings and logs. A helper, so it runs at the lowest priority and starts as few
 # processes as it can: shell built-ins for each turn, a few programs a minute for the logs on /storage.
@@ -444,6 +486,8 @@ watch_cards() {
         [ $((n % 5)) -eq 0 ] && tick=1 # every 10 seconds
         if [ $((n % 30)) -eq 0 ]; then # every minute
             if space_low; then trim_logs; else cap_logs; fi
+            # wcp-car's loop, in a process of its own (run_car's pid file holds its $$)
+            if car_wanted; then /bin/sh "$W/wcp-init" car </dev/null >/dev/null 2>&1 & fi
         fi
         [ -n "$tick" ] && kmsg_snapshot
         if [ "${WCP_LOG_LIVE:-0}" = 1 ] && [ -n "$tick" ]; then
@@ -466,7 +510,7 @@ watch_cards() {
             if [ -e "$m/wcp-off" ]; then
                 [ -e "$D/wcp-off" ] || { : > "$D/wcp-off"; sync; }
             elif [ -e "$m/wcp-on" ] && [ -e "$D/wcp-off" -o -s "$D/failcount" ]; then
-                rm -f "$D/wcp-off"; echo 0 > "$D/failcount"; sync
+                rm -f "$D/wcp-off"; echo 0 > "$D/failcount"; rm -f "$D/ipod-fails"; sync
             fi
             # The driver-disk rule alone. Off takes effect at once; on from the next start.
             if [ -e "$m/wcp-hotplug-off" ]; then
@@ -535,6 +579,7 @@ watch_cards() {
     done
 }
 [ "$1" = cards ] && { watch_cards; exit 0; }
+[ "$1" = car ] && { run_car; exit 0; }
 
 exec >>"$D/wcp.log" 2>&1
 log() { read -r up _ < /proc/uptime; echo "[$up] [wcp-init] $*"; }
