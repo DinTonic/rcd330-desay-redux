@@ -40,12 +40,41 @@ pub fn parse_info(line: &str) -> Option<AirPlayInfo> {
     if device_id.is_empty() || public_key.is_empty() {
         return None;
     }
-    Some(AirPlayInfo { port: port?, device_id, public_key, source_version: source_version.filter(|s| !s.is_empty()).unwrap_or_else(|| "280.33.11".into()) })
+    Some(AirPlayInfo { port: port?, device_id, public_key, source_version: source_version.filter(|s| !s.is_empty()).unwrap_or_else(|| "280.33.11".into()), gen: None })
+}
+
+/// What the CarPlay hook says by itself (src/wcp/fixtures/README.md, carplay.sock).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Event {
+    /// AirPlay (the stock Wi-Fi iAP session) up or down, for the session the hook numbers so (None: an older hook).
+    Iap(bool, Option<u64>),
+    /// The radio on, or in standby.
+    Power(bool),
+}
+
+/// An `event …` line; None for an event this wcpd does not know (it is not a reply either).
+pub fn parse_event(line: &str) -> Option<Event> {
+    let mut w = line.strip_prefix("event ")?.split_whitespace();
+    let (what, v, gen) = (w.next()?, w.next()?, w.next().and_then(|g| g.parse().ok()));
+    match what {
+        "iap" => Some(Event::Iap(v == "1", gen)),
+        "power" => Some(Event::Power(v == "1")),
+        _ => None,
+    }
+}
+
+/// `start`'s answer: the session's number, or None from a hook before the number.
+pub fn parse_start(reply: &str) -> Result<Option<u64>, String> {
+    match reply.split_once(' ') {
+        None if reply == "ok" => Ok(None),
+        Some(("ok", g)) => g.trim().parse().map(Some).map_err(|_| reply.to_string()),
+        _ => Err(reply.to_string()),
+    }
 }
 
 impl Control {
-    /// Wait for carplayservice to create the socket; `events` receives the Wi-Fi iAP on/off state.
-    pub fn connect(path: &str, wait: Duration, events: Sender<bool>) -> Result<Control, String> {
+    /// Wait for carplayservice to create the socket; `events` receives what the hook says by itself.
+    pub fn connect(path: &str, wait: Duration, events: Sender<Event>) -> Result<Control, String> {
         let start = Instant::now();
         let s = loop {
             match UnixStream::connect(path) {
@@ -59,10 +88,16 @@ impl Control {
         std::thread::spawn(move || {
             for line in BufReader::new(r).lines() {
                 let Ok(line) = line else { break };
-                match line.strip_prefix("event iap ") {
-                    Some(v) => { let _ = events.send(v == "1"); }
-                    None => { if tx.send(line).is_err() { break; } }
+                // Every `event …` line is the hook's own, known or not: taking an unknown one for a reply would answer
+                // the wrong request from then on.
+                if line.starts_with("event ") {
+                    match parse_event(&line) {
+                        Some(e) => { let _ = events.send(e); }
+                        None => println!("[wcpd] carplay.sock: {line} (not known here)"),
+                    }
+                    continue;
                 }
+                if tx.send(line).is_err() { break; }
             }
             // carplayservice is gone. Exit so wcp-init restarts us against the new socket.
             println!("[wcpd] control socket closed");
@@ -71,10 +106,24 @@ impl Control {
         Ok(Control { inner: Arc::new(Mutex::new((s, rx))) })
     }
 
+    /// Stop the wireless session `gen` (None: whichever runs, as before the session numbers).
+    pub fn stop(&self, gen: Option<u64>) -> Result<String, String> {
+        self.request(&gen.map(|g| format!("stop {g}")).unwrap_or_else(|| "stop".into()))
+    }
+
     pub fn request(&self, cmd: &str) -> Result<String, String> {
         let mut g = self.inner.lock().map_err(|_| "control lock poisoned")?;
         g.0.write_all(format!("{cmd}\n").as_bytes()).map_err(|e| e.to_string())?;
-        g.1.recv_timeout(Duration::from_secs(20)).map_err(|e| format!("{cmd}: {e}"))
+        match g.1.recv_timeout(Duration::from_secs(20)) {
+            Ok(r) => Ok(r),
+            // Replies are matched to requests by their order: a late one would answer the next request (a certificate
+            // request read "ok", and every CarPlay set-up failed). Start again instead; wcp-init restarts wcpd, and the
+            // broker's state survives in /tmp/run/wcp/broker.
+            Err(e) => {
+                println!("[wcpd] carplayservice did not answer \"{cmd}\" in 20 s ({e}): restarting so its replies line up again");
+                std::process::exit(5);
+            }
+        }
     }
 
     fn hex_reply(&self, cmd: &str) -> Result<Vec<u8>, String> {
@@ -94,13 +143,10 @@ impl Platform for Control {
         self.hex_reply(&format!("mfi-sign {}", hex(challenge)))
     }
     fn start_airplay(&mut self) -> Result<AirPlayInfo, String> {
-        let r = self.request("start")?;
-        if r != "ok" {
-            return Err(r);
-        }
+        let gen = parse_start(&self.request("start")?)?;
         for _ in 0..40 {
             if let Some(i) = parse_info(&self.request("info")?) {
-                return Ok(i);
+                return Ok(AirPlayInfo { gen, ..i });
             }
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -111,6 +157,18 @@ impl Platform for Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_hooks_events_and_start_answers() {
+        assert_eq!(parse_event("event iap 1 7"), Some(Event::Iap(true, Some(7))));
+        assert_eq!(parse_event("event iap 0"), Some(Event::Iap(false, None)));
+        assert_eq!(parse_event("event power 0"), Some(Event::Power(false)));
+        assert_eq!(parse_event("event weather sunny"), None);
+        assert_eq!(parse_event("ok 7"), None);
+        assert_eq!(parse_start("ok"), Ok(None));
+        assert_eq!(parse_start("ok 12"), Ok(Some(12)));
+        assert_eq!(parse_start("err start -3"), Err("err start -3".into()));
+    }
+
     #[test]
     fn hex_round_trip() {
         assert_eq!(unhex(&hex(&[0, 1, 254])).unwrap(), vec![0, 1, 254]);

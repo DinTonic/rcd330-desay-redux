@@ -1,0 +1,9 @@
+v=1
+btname=RCD330 AIR
+visible=12345
+pairing=02:00:00:00:AA:01|123456|Pixel 8
+paired=02:00:00:00:AA:01
+state=idle
+last=Test iPhone
+phone=0C:DB:EA:F0:BE:C3|0|cp|Test iPhone
+phone=02:00:00:00:AA:01|0|-|Pixel 8

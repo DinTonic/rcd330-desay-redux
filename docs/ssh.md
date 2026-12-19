@@ -16,7 +16,10 @@ access point is up. It is gone after `wcp-off` or a crash fallback, or if the ra
 2. Copy `~/.ssh/rcd330.pub` (the **.pub** file, never the private key) to the root of a card as
    `wcp-ssh-key.pub`. Up to 8 keys, one per line (`ssh-ed25519`, `ssh-rsa` or `ecdsa-sha2-*`).
 3. Also make a `wcp-logs` folder on the card, and put the card in the radio. Within about 10 seconds the key is
-   installed, and `wcp-logs/wifi.txt` holds the network name, the password and the radio's host key.
+   installed, and `wcp-logs/wifi.txt` holds the network name, the password and the radio's host key. The network
+   name, the password and the radio's address are also on App-Connect's Phones screen, Settings > About, with no
+   card: the only place in an image whose card copier is an add-on's (`WCP_CARD_LOGS=0`, the desay-aa image), which
+   never writes the password to a card.
 4. Join the laptop to that network (5 GHz), then:
 
    ```bash

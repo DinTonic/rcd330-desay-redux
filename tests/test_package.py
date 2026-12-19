@@ -82,7 +82,8 @@ for libname in ("libwcp-carplay.so", "libwcp-appconnect.so", "libwcp-radio.so", 
     vers = sorted({tuple(map(int, v.split("."))) for v in re.findall(rb"GLIBC_([0-9.]+)\0", lib) for v in [v.decode()]})
     check(libname + " needs no newer glibc than the radio", bool(vers) and vers[-1] <= tuple(map(int, os.environ.get("RADIO_GLIBC", "2.15").split("."))), vers)
 for f in ("wcp.conf", "wcp-init", "wcp-hotplug", "firmware/rtl8821c_fw.bin", "firmware/rtl8821c_config.bin",
-          "res/wcp-list-N.png", "res/wcp-list-P.png", "res/wcp-del-N.png", "res/wcp-del-P.png"):
+          "res/wcp-list-N.png", "res/wcp-list-P.png", "res/wcp-del-N.png", "res/wcp-del-P.png",
+          "res/wcp-kind-cp.png", "res/wcp-kind-aa.png"):
     check("present: " + f, "./wcp/" + f in n)
 # A local build's own checks (private/, git-ignored; not part of this repository), with the same check() and n.
 if os.path.isfile("/p/private/tests/test_private.py"):

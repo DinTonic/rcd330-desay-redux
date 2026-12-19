@@ -26,3 +26,5 @@ in_kernel bash /p/scripts/build_test_helpers.sh
 in_tools bash /p/scripts/build_userspace.sh
 in_tools python3 -I /p/scripts/package.py "$FW" /w/fw/svp.bin /w/stage /out
 in_tools python3 -I /p/tests/test_package.py "$FW" /out
+# wcp-init and the wrapper with stubbed hardware, as in ./build.sh.
+in_tools sh /p/tests/test_wcp_init_replug.sh /p

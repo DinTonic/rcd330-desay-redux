@@ -1,0 +1,6 @@
+v=1
+btname=RCD330 AIR
+quiet=1
+state=idle
+last=Test iPhone
+phone=0C:DB:EA:F0:BE:C3|0|cp|Test iPhone

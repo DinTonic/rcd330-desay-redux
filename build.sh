@@ -13,3 +13,5 @@ in_tools python3 -I /p/tools/check-imports.py /w/fw/radio.symvers /w/kernel/wcp 
 in_tools bash /p/scripts/build_userspace.sh
 in_tools python3 -I /p/scripts/package.py "/fw/$(basename "$FIRMWARE")" /w/fw/svp.bin /w/stage /out
 in_tools python3 -I /p/tests/test_package.py "/fw/$(basename "$FIRMWARE")" /out
+# wcp-init and the wrapper with stubbed hardware: plug-in, standby, restarts, settings order (about 2 minutes).
+in_tools sh /p/tests/test_wcp_init_replug.sh /p

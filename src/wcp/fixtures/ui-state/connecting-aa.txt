@@ -1,0 +1,10 @@
+v=1
+btname=RCD330 AIR
+held=02:00:00:00:AA:01
+state=connecting
+addr=02:00:00:00:AA:01
+kind=aa
+name=Pixel 8
+last=Pixel 8
+phone=02:00:00:00:AA:01|1|aa|Pixel 8
+phone=0C:DB:EA:F0:BE:C3|0|cp|Test iPhone

@@ -2,7 +2,9 @@
 
 ## First pairing
 
-The dongle is visible for pairing for 5 minutes after each radio start, and always until a phone has paired.
+The dongle is always visible for pairing until the first phone has paired. After that, it is visible only while
+**Add phone** in App-Connect is open (5 minutes; see [Several phones](#several-phones)). `WCP_PAIR_AT_START=1` in `wcp.conf` also makes it visible for 5 minutes after each radio start, as older
+versions did ([switches-and-logs.md](switches-and-logs.md#settings)).
 
 1. Turn on the car and radio, with the dongle plugged in. Wait about a minute.
 2. On the iPhone, open **Settings > General > CarPlay**. **RCD330 AIR** appears under **Other Cars** (Available Cars on
@@ -34,16 +36,19 @@ Bluetooth on the phone.
 
 ## Several phones
 
-The radio remembers up to eight phones. In **App-Connect**, the screen shows the name of the phone that is
-connected (or was used last), and a **Phones** button next to **Info** opens a list:
+The radio remembers up to eight phones. With the dongle in, **App-Connect** shows them as tiles, like the radio's
+presets: the phone in use first, then the most recently used ([phones-screen.md](phones-screen.md)).
 
-- tap a phone to hand the car to it (• marks the one in use);
-- **+ Add phone** makes the car visible for pairing for 5 minutes;
-- the **✕** at the end of a phone's row forgets it: tap it once ("Forget this phone?"), then again within 5
-  seconds. The car drops that phone's pairing and, if it was the last, becomes visible for a new one. Forget
-  **RCD330 AIR** on the phone as well.
+- **Tap a phone** to connect it. If another phone is in use, the radio asks first, then hands the car over. Tap the
+  phone in use to go back to CarPlay or Android Auto.
+- **Add phone** makes the car visible for pairing for 5 minutes. The screen says where to start on the phone and
+  follows the pairing as it happens. A phone paired there takes the car at once.
+- **Disconnect** ends the session in use. The car then waits until you tap a phone, or until it is next started.
+- **Forget** puts a bin under every phone. Tap a bin, then **Forget**. Forget **RCD330 AIR** on the phone as well.
+- **Info** has short pages on pairing, troubleshooting and the versions.
 
-`wcp-appconnect-off` on a card turns the phone name and the Phones button off; App-Connect is then stock.
+`wcp-appconnect-off` on a card turns all this off; App-Connect is then stock. `WCP_UI_SCREEN=0` in `wcp.conf`
+brings back the older Phones button and list instead of the tiles.
 
 ## If something goes wrong
 
@@ -51,7 +56,7 @@ Put the log card (an empty `wcp-logs` folder) in the radio; see [switches-and-lo
 
 | What you see | What to do |
 |---|---|
-| No **RCD330 AIR** on the phone | Restart the radio and try within 5 minutes. `wcp-logs/usb.txt` should list the dongle; `wcp.log` says "no supported dongle" if its ID is not known |
+| No **RCD330 AIR** on the phone | Once a phone has paired, tap **Add phone** in App-Connect and pair within 5 minutes. `wcp-logs/usb.txt` should list the dongle; `wcp.log` says "no supported dongle" if its ID is not known |
 | Pairs, but CarPlay never opens | Collect `wcp-logs`: `wcp.log` shows how far the set-up got |
 | "Could not connect" | Restart the radio. If it repeats, collect `wcp-logs` |
 | The radio restarts or freezes with the dongle in | Unplug the dongle. After three failed starts the radio turns wireless off by itself |
@@ -60,4 +65,5 @@ Put the log card (an empty `wcp-logs` folder) in the radio; see [switches-and-lo
 | You want stock CarPlay back | An empty `wcp-off` file on a card, then restart the radio. `wcp-on` turns it back on |
 
 When reporting a problem, send the `wcp-logs` folder, but delete `wifi.txt` from it: it holds the access point's
-password.
+password. (In the desay-aa image the folder is `logs`, for both projects, with no password in it and names and
+addresses replaced by tokens.)

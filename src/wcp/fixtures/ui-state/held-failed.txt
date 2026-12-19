@@ -1,0 +1,8 @@
+v=1
+btname=RCD330 AIR
+failed=4A:11:22:33:44:55|noanswer
+held=4A:11:22:33:44:55
+state=idle
+last=Second iPhone
+phone=4A:11:22:33:44:55|0|cp|Second iPhone
+phone=0C:DB:EA:F0:BE:C3|0|cp|Test iPhone

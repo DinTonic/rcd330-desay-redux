@@ -1,0 +1,10 @@
+v=1
+btname=RCD330 AIR
+confirm=0C:DB:EA:F0:BE:C3
+state=connecting
+addr=0C:DB:EA:F0:BE:C3
+kind=cp
+name=Test iPhone
+last=Test iPhone
+phone=0C:DB:EA:F0:BE:C3|1|cp|Test iPhone
+phone=02:00:00:00:AA:01|0|aa|Pixel 8

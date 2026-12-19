@@ -3,9 +3,11 @@
 W=/svp/wcp
 D=/storage/data/wcp
 S=$W/stock/carplayservice
-MAX=3
-. "$W/wcp.conf" 2>/dev/null && MAX=${WCP_MAX_BOOT_FAILS:-3}
-[ -f "$D/wcp.conf" ] && . "$D/wcp.conf" 2>/dev/null && MAX=${WCP_MAX_BOOT_FAILS:-3}  # local overrides, as wcp-init reads them
+# Settings in wcp-init's order: the defaults, an add-on's wcp.d/*.conf in name order, then the local copy, which wins.
+for f in "$W/wcp.conf" "$W"/wcp.d/*.conf "$D/wcp.conf"; do
+    [ -f "$f" ] && . "$f" 2>/dev/null
+done
+MAX=${WCP_MAX_BOOT_FAILS:-3}
 
 stock() { exec "$S" "$@"; }
 
@@ -25,6 +27,9 @@ echo $((fails + 1)) > "$D/failcount" 2>/dev/null || stock "$@"
 # Commit the count before anything else starts: a kernel crash soon after boot must not lose it.
 sync
 
+# A restart of the service within one boot runs these steps again. wcp-init keeps them to once per boot where that
+# matters: rotate and the main run do nothing while this boot's main run (init.pid) is alive, and the three mounts
+# find their folder already mounted and leave it as it is.
 # Start this run's logs fresh, keeping earlier ones, before anything writes to them.
 /bin/sh "$W/wcp-init" rotate </dev/null >/dev/null 2>&1
 # Before App-Connect can start: it is started on demand, after the services.
@@ -51,4 +56,4 @@ vp=${WCP_VIDEO_PROBE:-}
 [ -f "$W/hooks/video-probe" ] && . "$W/hooks/video-probe"
 # WCP_VIDEO_RECORD=1 in wcp.conf: play mode also records every message to /storage/data/wcp/video-probe (session keys
 # included, so keep it private and turn it off after).
-WCP_ENABLED=1 WCP_VIDEO_PROBE="$vp" WCP_VIDEO_RECORD="${WCP_VIDEO_RECORD:-}" WCP_MAX_FPS="${WCP_MAX_FPS:-}" LD_PRELOAD="$W/libwcp-carplay.so${LD_PRELOAD:+:$LD_PRELOAD}" exec "$S" "$@"
+WCP_ENABLED=1 WCP_VIDEO_PROBE="$vp" WCP_VIDEO_RECORD="${WCP_VIDEO_RECORD:-}" WCP_MAX_FPS="${WCP_MAX_FPS:-}" WCP_AUDIO_BUFFER_MS="${WCP_AUDIO_BUFFER_MS:-}" LD_PRELOAD="$W/libwcp-carplay.so${LD_PRELOAD:+:$LD_PRELOAD}" exec "$S" "$@"

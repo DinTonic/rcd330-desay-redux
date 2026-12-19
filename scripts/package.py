@@ -50,6 +50,7 @@ subprocess.run(["python3", "-I", ROOT + "/tools/radio_icons.py", stage + "/app-p
                stdout=subprocess.DEVNULL)
 os.remove(stage + "/app-pkg.bin")
 subprocess.run(["python3", "-I", ROOT + "/tools/popup_art.py", wcp + "/res"], check=True)  # the pop-up's rows
+subprocess.run(["python3", "-I", ROOT + "/tools/phones_art.py", wcp + "/res"], check=True)  # the Phones screen (desay-aa)
 for name in os.listdir(wcp + "/res"):
     os.chmod(wcp + "/res/" + name, 0o644)
 with tarfile.open(svp, "r:gz") as t, open(wcp + "/stock/carplayservice", "wb") as f:
